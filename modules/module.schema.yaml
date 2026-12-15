@@ -1,0 +1,43 @@
+# TROC module.yaml contract — validated by troc/modules.py::load_module
+# Fields marked required must be present; unknown fields are rejected.
+
+id: string                      # required, ^[a-z0-9][a-z0-9._-]{1,63}$
+type: string                    # required: prompt | lora | expert_pack | specialist
+version: string                 # required, semver recommended
+base_compat: string             # required: "<name>@<ckpt>" — frozen base binding
+                                #   example: troc-m@ckpt-014
+
+# provenance ---------------------------------------------------------------
+data_licenses: [string]         # required for ALL types (CC0, MIT, …)
+description: string             # optional, one paragraph
+created_at: string              # optional, ISO date
+
+# weights (weighted types only) -------------------------------------------
+checksum: string                # required for lora/expert_pack/specialist:
+                                #   sha256:<64 hex>
+size_mb: number                 # optional, reported size on disk
+rank: number                    # lora only, 1..64 (adapter max_rank)
+target_layers: [string]         # lora only, subset of adapter_manifest targets:
+                                #   attn.q | attn.k | attn.v | attn.o
+                                #   ffn.gate | ffn.up | ffn.down
+
+# routing ------------------------------------------------------------------
+activation_token: string        # optional, "<|mod:NN|>" with NN in 00..63
+
+# quality gate -------------------------------------------------------------
+eval_card:                      # filled by the teacher before registration
+  skill_bench: number           # primary skill metric delta vs base
+  interference: map             # other-module-id → delta (must be > -epsilon)
+  latency_p95_ms: number
+  notes: string
+
+# example (lora) -----------------------------------------------------------
+# id: troc.code
+# type: lora
+# version: "1.0.0"
+# base_compat: troc-m@ckpt-014
+# checksum: sha256:ab12…(64 hex)
+# rank: 32
+# target_layers: [attn.q, attn.v, ffn.gate, ffn.up, ffn.down]
+# data_licenses: [CC-BY-4.0]
+# activation_token: "<|mod:03|>"

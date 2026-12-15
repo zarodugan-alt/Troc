@@ -1,0 +1,52 @@
+# Teacher lesson plan — cycle 00 (Phase 0 → Phase 1 gate)
+#
+# The teacher (in-session reviewer now; API teacher later) owns this file.
+# Update it every cycle; results are graded against `gates`.
+
+meta:
+  cycle: 0
+  stage: phase0_skeleton
+  date: "2026-12-15"
+  author: teacher
+  status: active
+
+context:
+  base: null                      # no base model yet
+  gpu_pool_hours_remaining: unknown   # API does not report — observe refusals
+  tpu_pool_hours_remaining: unknown
+  last_run: null
+
+objectives:
+  - "Land Phase 0 skeleton: docs, contracts, workflows, spikes"
+  - "User adds KAGGLE_USERNAME/KAGGLE_KEY; Secrets Liveness + Kaggle Smoke go green"
+  - "Run backend + optimizer spikes on Kaggle; record results here"
+  - "Then: Phase 1 data pipeline → corpus v1 (≥500M clean tokens)"
+
+recipe:                            # nothing trainable yet — placeholders
+  model: troc-tiny                 # spike config only
+  optimizer: pending_spike         # adamw | adafactor | muon → decided by spike
+  schedule: wsd                    # warmup-stable-decay (any-point resumable)
+  tokens_per_step: null
+  lr: null
+
+data:
+  sources: []                      # Phase 1: gutenberg, wikibooks, openstax, UN docs
+  min_clean_tokens: 500000000
+  fertility_gate: true             # must pass BEFORE vocab freeze (ARCH §7)
+
+gates:                             # pass criteria before next lesson
+  ci_green: true
+  secrets_liveness_green: false    # ← flips when user adds secrets
+  kaggle_smoke_green: false        # ← flips when smoke passes
+  spike_metrics_recorded: false    # backend + optimizer results pasted below
+  resume_kill_test_green: false    # CI harness on a torch machine
+
+spike_results: {}                  # paste: {"backend": {...}, "optimizer": [...]}
+
+next_actions:
+  - owner: user
+    action: "Add KAGGLE_USERNAME + KAGGLE_KEY (docs/SECRETS.md), run Secrets Liveness"
+  - owner: teacher
+    action: "Review spike metrics; pick optimizer + backend; write lesson-01"
+  - owner: user
+    action: "Say 'run' to start Phase 1 (data pipeline job)"

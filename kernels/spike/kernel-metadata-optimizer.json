@@ -1,0 +1,14 @@
+{
+  "id": "zarodugan-alt/troc-spike-optimizer",
+  "title": "TROC Spike Optimizer",
+  "code_file": "optimizer_spike.py",
+  "language": "python",
+  "kernel_type": "script",
+  "is_private": true,
+  "enable_gpu": true,
+  "enable_internet": true,
+  "dataset_sources": [],
+  "competition_sources": [],
+  "kernel_sources": [],
+  "keywords": ["troc", "spike"]
+}

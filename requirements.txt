@@ -1,0 +1,7 @@
+# Runtime dependencies.
+# NOTE: torch/xformers/numpy are preinstalled on Kaggle images; this file
+# documents what the training kernel expects. CI does NOT install torch
+# (model tests auto-skip there).
+torch>=2.2
+numpy>=1.24
+pyyaml>=6.0
