@@ -42,14 +42,42 @@ jobs:
           done
           if [ "$missing" -ne 0 ]; then exit 1; fi
 
-      - name: Auth preflight (read-only)
+      - name: Normalize credentials (trim whitespace / heal pasted kaggle.json)
         env:
-          KAGGLE_USERNAME: ${{ secrets.KAGGLE_USERNAME }}
-          KAGGLE_KEY: ${{ secrets.KAGGLE_KEY }}
+          RAW_USERNAME: ${{ secrets.KAGGLE_USERNAME }}
+          RAW_KEY: ${{ secrets.KAGGLE_KEY }}
+        run: |
+          python3 - <<'PY'
+          import json, os, re, pathlib
+          user = (os.environ.get("RAW_USERNAME") or "").strip()
+          key = (os.environ.get("RAW_KEY") or "").strip()
+          # Common paste mistake: the whole kaggle.json landed in one secret
+          if key.startswith("{") or key.startswith("["):
+              try:
+                  data = json.loads(key)
+                  user = (data.get("username") or user).strip()
+                  key = (data.get("key") or key).strip()
+                  print("healed: parsed kaggle.json from KAGGLE_KEY")
+              except Exception as e:
+                  print(f"warning: KAGGLE_KEY looks like JSON but failed to parse: {e}")
+          # Strip any stray CR/quotes the user may have pasted
+          user = user.strip().strip('"').strip("'")
+          key = key.strip().strip('"').strip("'")
+          if not user or not key:
+              print("::error::credentials still empty after normalization")
+              raise SystemExit(1)
+          with open(os.environ["GITHUB_ENV"], "a") as f:
+              f.write(f"KAGGLE_USERNAME={user}\n")
+              f.write(f"KAGGLE_KEY={key}\n")
+          print("credentials normalized (values hidden)")
+          PY
+
+      - name: Auth preflight (read-only)
         run: |
           set -euo pipefail
           OUT=$(kaggle kernels list --mine --page-size 3 2>&1) || {
-            echo "::error::Kaggle auth failed — check KAGGLE_USERNAME/KAGGLE_KEY values"
+            FIRST=$(echo "$OUT" | head -3 | tr '\n' '|' | cut -c1-400)
+            echo "::error::Kaggle auth failed → ${FIRST}"
             { echo '```'; echo "$OUT"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
             exit 1
           }
