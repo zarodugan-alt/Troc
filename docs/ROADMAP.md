@@ -19,11 +19,15 @@ Legend: [x] done · [~] in progress · [ ] not started
 - [ ] **User:** add `KAGGLE_USERNAME` + `KAGGLE_KEY` (docs/SECRETS.md)
 - [ ] **User:** run *Secrets Liveness* workflow → green
 - [ ] **User:** run *Kaggle Smoke* workflow → green
+- [x] Spike dispatch workflow (Actions pushes→runs→fetches spike kernels on Kaggle)
 - [ ] Hot-swap spike on a stand-in base (llama.cpp alias swap) — needs Kaggle
       or local machine with internet
 - [ ] Backend spike results (T4 vs TPU) + optimizer A/B results → recorded here
 
 ## Phase 1 — Data
+[x] Data pipeline core + tests (source registry w/ blocklist, Gutenberg
+    strip/normalize/quality, MinHash dedup, fertility gate, sha256 manifest)
+[ ] Fetch jobs (Actions, network-enabled) pulling registry sources
 [ ] Corpus v1 (≥500M clean tokens), license manifest, fertility gate,
     yield gate, per-language report → versioned Kaggle Dataset
 
