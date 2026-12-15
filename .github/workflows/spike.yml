@@ -91,20 +91,25 @@ jobs:
 
       - name: Auth preflight (read-only, retried)
         run: |
-          set -uo pipefail
+          # GitHub invokes run: blocks with `bash -e` already ON — disable it
+          # so we control failure handling ourselves (retry + report).
+          set +e
+          set -o pipefail
           [ -n "${KAGGLE_USERNAME:-}" ] && U=yes || U=no
           [ -n "${KAGGLE_KEY:-}" ] && K=yes || K=no
           echo "::notice::preflight env: KAGGLE_USERNAME=${U} KAGGLE_KEY=${K}"
+          ls -la ~/.kaggle/ 2>/dev/null | sed 's/^/config-dir: /' || echo "config-dir: MISSING"
           CODE=1; OUT=""
           for attempt in 1 2 3; do
-            OUT=$(kaggle kernels list --mine --page-size 3 2>&1); CODE=$?
+            OUT=$(kaggle kernels list --mine --page-size 3 2>&1)
+            CODE=$?
+            echo "::notice::kaggle attempt ${attempt} exit=${CODE}"
             [ "$CODE" -eq 0 ] && break
-            echo "attempt ${attempt} failed (exit ${CODE}); retrying in 10s…"
-            sleep 10
+            [ "$attempt" -lt 3 ] && sleep 10
           done
           if [ "$CODE" -ne 0 ]; then
             if echo "$OUT" | grep -qi "Authentication required"; then
-              echo "::error::Kaggle API returned 401 — the credential VALUES were rejected. Fix: regenerate the token at kaggle.com/settings/api (it starts with KGAT), put it in KAGGLE_KEY (or a KAGGLE_API_TOKEN secret), and set KAGGLE_USERNAME to the exact username shown on your Kaggle Account page (not the display name)."
+              echo "::error::Kaggle API returned 401 — the credential VALUES were rejected. Fix: regenerate the token at kaggle.com/settings/api (starts with KGAT), put it in KAGGLE_KEY (or KAGGLE_API_TOKEN secret), and set KAGGLE_USERNAME to the exact username on your Kaggle Account page (not the display name)."
             else
               FIRST=$(echo "$OUT" | head -3 | tr '\n' '|' | cut -c1-400)
               echo "::error::kaggle failed → ${FIRST}"
@@ -113,6 +118,7 @@ jobs:
             exit 1
           fi
           echo "Auth OK. Your kernels:"; echo "$OUT" | head -5
+          exit 0
 
       - name: Bundle troc package
         run: |
