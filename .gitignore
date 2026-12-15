@@ -1,0 +1,36 @@
+# Byte-compiled / caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Envs
+.venv/
+venv/
+env/
+
+# Editors / OS
+.idea/
+.vscode/
+.DS_Store
+.ipynb_checkpoints/
+
+# Build / artifacts (keep generated stuff out of git)
+build/
+dist/
+*.egg-info/
+artifacts/
+*.gguf
+*.onnx
+*.pt
+*.pth
+*.safetensors
+metrics/
+*.log
+
+# Secrets — never commit
+.kaggle/
+kaggle.json
+.env
+*.pem

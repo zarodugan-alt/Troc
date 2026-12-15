@@ -1,0 +1,39 @@
+name: Kaggle Smoke
+
+# Connectivity smoke test: proves Actions can reach the Kaggle API with the
+# stored credentials. Safe — read-only calls, no GPU quota consumed.
+
+on:
+  workflow_dispatch:
+
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install Kaggle API
+        run: pip install kaggle
+      - name: Verify credentials exist (values hidden)
+        env:
+          KAGGLE_USERNAME: ${{ secrets.KAGGLE_USERNAME }}
+          KAGGLE_KEY: ${{ secrets.KAGGLE_KEY }}
+        run: |
+          if [ -z "$KAGGLE_KEY" ] || [ -z "$KAGGLE_USERNAME" ]; then
+            echo "::error::Kaggle secrets missing — add them first (docs/SECRETS.md), then run 'Secrets Liveness'"
+            exit 1
+          fi
+          echo "Secrets present (values not printed)."
+      - name: Kaggle API connectivity (read-only)
+        env:
+          KAGGLE_USERNAME: ${{ secrets.KAGGLE_USERNAME }}
+          KAGGLE_KEY: ${{ secrets.KAGGLE_KEY }}
+        run: |
+          set -euo pipefail
+          echo "Listing own kernels (read-only)…"
+          kaggle kernels list --mine --page-size 5 || true
+          echo "Listing competitions (read-only)…"
+          kaggle competitions list --page-size 5
+          echo "✅ Kaggle API reachable."

@@ -1,0 +1,39 @@
+# Secrets setup
+
+This repo never sees, prints, or stores secret *values*. GitHub stores them
+encrypted; workflows receive them only as masked env vars; this agent's
+integration token cannot read them at all (verified: `gh secret list` → 403).
+
+## Required for the Kaggle loop
+
+1. **Kaggle API token**
+   - Go to https://www.kaggle.com → **Account → API → Create New Token**
+   - This downloads `kaggle.json` containing `username` and a `key`
+     (current keys are `KGAT…`-prefixed). Do **not** commit it.
+2. **Add to GitHub**
+   - Repo → **Settings → Secrets and variables → Actions → New repository secret**
+   - Add exactly two secrets:
+     - `KAGGLE_USERNAME` = the username from `kaggle.json`
+     - `KAGGLE_KEY` = the key from `kaggle.json`
+
+## Optional (teacher upgrade)
+
+- `TEACHER_API_KEY` — enables the autonomous first-pass teacher job later
+  (Phase 7). Leave unset while we run semi-auto (teacher = review in-session).
+
+## Verify without exposing values
+
+- Run the **Secrets Liveness** workflow (Actions → Secrets Liveness → Run
+  workflow). It checks *emptiness only* and reports:
+  - ✅ `KAGGLE_USERNAME` / `KAGGLE_KEY` present
+  - ⚠️ `TEACHER_API_KEY` optional, not set
+  - ❌ missing required secrets → job fails with this file as the fix guide.
+- Locally: `scripts/check_secrets.sh` (fails if required secrets absent from
+  the environment — never prints values).
+
+## Rules
+
+- Secrets never go into kernels, notebooks, logs, or config files.
+- Kaggle kernels authenticate via the platform's session auth for dataset
+  operations — no keys are written inside notebooks.
+- Rotate the Kaggle token if it ever appears in a log or commit.
