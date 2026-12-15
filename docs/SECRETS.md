@@ -14,7 +14,18 @@ integration token cannot read them at all (verified: `gh secret list` → 403).
    - Repo → **Settings → Secrets and variables → Actions → New repository secret**
    - Add exactly two secrets:
      - `KAGGLE_USERNAME` = the username from `kaggle.json`
-     - `KAGGLE_KEY` = the key from `kaggle.json`
+       (the handle in `kaggle.com/<handle>` — **not** your display name)
+     - `KAGGLE_KEY` = the key from `kaggle.json` — modern `KGAT…` tokens are
+       fine here: the pipeline detects them and also writes
+       `~/.kaggle/access_token`, which is the path the current kaggle CLI prefers
+   - Optional: `KAGGLE_API_TOKEN` — if you prefer to store the token under its
+     own name instead of `KAGGLE_KEY`
+
+**401 troubleshooting:** if the Secrets Liveness/Kaggle checks fail with
+"Authentication required…" *after* confirming both secrets are set, Kaggle
+rejected the **values** (not the names). Regenerate the token at
+kaggle.com/settings/api, update `KAGGLE_KEY`, and double-check
+`KAGGLE_USERNAME` is the exact Account-page username.
 
 ## Optional (teacher upgrade)
 
