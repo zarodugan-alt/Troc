@@ -1,0 +1,107 @@
+name: Kaggle Spikes
+
+# Pushes the Phase-0 spike kernels to Kaggle using repo secrets, runs them on
+# a GPU session (a few minutes of quota), and pulls the metrics back.
+# Fails fast — with a clear message — if Kaggle secrets are missing or the
+# weekly quota is exhausted (quota refusal is PARSED, never assumed).
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/spike.yml
+
+concurrency:
+  group: kaggle-spike
+  cancel-in-progress: false
+
+jobs:
+  spike:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install tooling
+        run: pip install kaggle pyyaml
+
+      - name: Verify Kaggle secrets exist (values hidden)
+        env:
+          KAGGLE_USERNAME: ${{ secrets.KAGGLE_USERNAME }}
+          KAGGLE_KEY: ${{ secrets.KAGGLE_KEY }}
+        run: |
+          missing=0
+          for n in KAGGLE_USERNAME KAGGLE_KEY; do
+            if [ -z "${!n}" ]; then echo "::error::${n} is NOT set (docs/SECRETS.md)"; missing=1;
+            else echo "::notice::${n} is set (value hidden)"; fi
+          done
+          if [ "$missing" -ne 0 ]; then exit 1; fi
+
+      - name: Bundle troc package into spike kernels
+        run: |
+          rm -rf kernels/spike/troc
+          cp -r troc kernels/spike/troc
+          cp kernels/spike/kernel-metadata-backend.json kernels/spike/kernel-metadata.json
+
+      - name: Run backend spike (GPU session)
+        env:
+          KAGGLE_USERNAME: ${{ secrets.KAGGLE_USERNAME }}
+          KAGGLE_KEY: ${{ secrets.KAGGLE_KEY }}
+        run: |
+          set -euo pipefail
+          kaggle kernels push -p kernels/spike
+          set +e
+          OUT=$(kaggle kernels run -p kernels/spike -w -v 2>&1)
+          CODE=$?
+          set -e
+          echo "$OUT" | tail -20
+          if echo "$OUT" | grep -qi "quota"; then
+            echo "::error::Kaggle GPU quota exhausted → state WAITING_RESET (weekly reset, community reports Sat 00:00 UTC)"
+            exit 3
+          fi
+          if [ "$CODE" -ne 0 ]; then echo "::error::backend spike kernel failed"; exit "$CODE"; fi
+          kaggle kernels output zarodugan-alt/troc-spike-backend -p /tmp/spike-backend
+          echo "### Backend spike metrics" >> "$GITHUB_STEP_SUMMARY"
+          echo '```json' >> "$GITHUB_STEP_SUMMARY"
+          cat /tmp/spike-backend/spike_metrics.json >> "$GITHUB_STEP_SUMMARY"
+          echo '' >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Run optimizer spike (GPU session)
+        env:
+          KAGGLE_USERNAME: ${{ secrets.KAGGLE_USERNAME }}
+          KAGGLE_KEY: ${{ secrets.KAGGLE_KEY }}
+        run: |
+          set -euo pipefail
+          cp kernels/spike/kernel-metadata-optimizer.json kernels/spike/kernel-metadata.json
+          kaggle kernels push -p kernels/spike
+          set +e
+          OUT=$(kaggle kernels run -p kernels/spike -w -v 2>&1)
+          CODE=$?
+          set -e
+          echo "$OUT" | tail -20
+          if echo "$OUT" | grep -qi "quota"; then
+            echo "::error::Kaggle quota exhausted during optimizer spike → WAITING_RESET"
+            exit 3
+          fi
+          if [ "$CODE" -ne 0 ]; then echo "::error::optimizer spike kernel failed"; exit "$CODE"; fi
+          kaggle kernels output zarodugan-alt/troc-spike-optimizer -p /tmp/spike-optimizer
+          echo "### Optimizer spike metrics" >> "$GITHUB_STEP_SUMMARY"
+          echo '```json' >> "$GITHUB_STEP_SUMMARY"
+          cat /tmp/spike-optimizer/optimizer_spike.json >> "$GITHUB_STEP_SUMMARY"
+          echo '' >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload metrics artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: spike-metrics
+          path: |
+            /tmp/spike-backend/**
+            /tmp/spike-optimizer/**
+          if-no-files-found: warn
