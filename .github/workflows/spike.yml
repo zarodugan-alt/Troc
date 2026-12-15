@@ -42,15 +42,17 @@ jobs:
           done
           if [ "$missing" -ne 0 ]; then exit 1; fi
 
-      - name: Normalize credentials (trim whitespace / heal pasted kaggle.json)
+      - name: Prepare Kaggle credentials (token file + kaggle.json)
         env:
           RAW_USERNAME: ${{ secrets.KAGGLE_USERNAME }}
           RAW_KEY: ${{ secrets.KAGGLE_KEY }}
+          RAW_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
         run: |
           python3 - <<'PY'
-          import json, os, re, pathlib
-          user = (os.environ.get("RAW_USERNAME") or "").strip()
-          key = (os.environ.get("RAW_KEY") or "").strip()
+          import json, os, pathlib
+          user = (os.environ.get("RAW_USERNAME") or "").strip().strip('"').strip("'")
+          key = (os.environ.get("RAW_KEY") or "").strip().strip('"').strip("'")
+          token = (os.environ.get("RAW_TOKEN") or "").strip()
           # Common paste mistake: the whole kaggle.json landed in one secret
           if key.startswith("{") or key.startswith("["):
               try:
@@ -60,27 +62,56 @@ jobs:
                   print("healed: parsed kaggle.json from KAGGLE_KEY")
               except Exception as e:
                   print(f"warning: KAGGLE_KEY looks like JSON but failed to parse: {e}")
-          # Strip any stray CR/quotes the user may have pasted
-          user = user.strip().strip('"').strip("'")
-          key = key.strip().strip('"').strip("'")
-          if not user or not key:
-              print("::error::credentials still empty after normalization")
+          kdir = pathlib.Path.home() / ".kaggle"
+          kdir.mkdir(mode=0o700, exist_ok=True)   # pre-existing dir → CLI resolves config here
+          written = []
+          # Modern KGAT tokens authenticate via the access-token path (the CLI
+          # tries it FIRST and introspects the username from the token).
+          if token or key.upper().startswith("KGAT"):
+              t = token or key
+              p = kdir / "access_token"
+              p.write_text(t)
+              p.chmod(0o600)
+              written.append("access_token")
+          # Legacy username/key pair as fallback (and for old-style keys)
+          if user and key:
+              p = kdir / "kaggle.json"
+              p.write_text(json.dumps({"username": user, "key": key}))
+              p.chmod(0o600)
+              written.append("kaggle.json")
+          if not written:
+              print("::error::no usable credentials (username/key/token all empty after normalization)")
               raise SystemExit(1)
-          with open(os.environ["GITHUB_ENV"], "a") as f:
-              f.write(f"KAGGLE_USERNAME={user}\n")
-              f.write(f"KAGGLE_KEY={key}\n")
-          print("credentials normalized (values hidden)")
+          if user and key:
+              with open(os.environ["GITHUB_ENV"], "a") as f:
+                  f.write(f"KAGGLE_USERNAME={user}\n")
+                  f.write(f"KAGGLE_KEY={key}\n")
+          print(f"credential files written: {', '.join(written)} (values hidden)")
           PY
 
-      - name: Auth preflight (read-only)
+      - name: Auth preflight (read-only, retried)
         run: |
-          set -euo pipefail
-          OUT=$(kaggle kernels list --mine --page-size 3 2>&1) || {
-            FIRST=$(echo "$OUT" | head -3 | tr '\n' '|' | cut -c1-400)
-            echo "::error::Kaggle auth failed → ${FIRST}"
+          set -uo pipefail
+          [ -n "${KAGGLE_USERNAME:-}" ] && U=yes || U=no
+          [ -n "${KAGGLE_KEY:-}" ] && K=yes || K=no
+          echo "::notice::preflight env: KAGGLE_USERNAME=${U} KAGGLE_KEY=${K}"
+          CODE=1; OUT=""
+          for attempt in 1 2 3; do
+            OUT=$(kaggle kernels list --mine --page-size 3 2>&1); CODE=$?
+            [ "$CODE" -eq 0 ] && break
+            echo "attempt ${attempt} failed (exit ${CODE}); retrying in 10s…"
+            sleep 10
+          done
+          if [ "$CODE" -ne 0 ]; then
+            if echo "$OUT" | grep -qi "Authentication required"; then
+              echo "::error::Kaggle API returned 401 — the credential VALUES were rejected. Fix: regenerate the token at kaggle.com/settings/api (it starts with KGAT), put it in KAGGLE_KEY (or a KAGGLE_API_TOKEN secret), and set KAGGLE_USERNAME to the exact username shown on your Kaggle Account page (not the display name)."
+            else
+              FIRST=$(echo "$OUT" | head -3 | tr '\n' '|' | cut -c1-400)
+              echo "::error::kaggle failed → ${FIRST}"
+            fi
             { echo '```'; echo "$OUT"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
             exit 1
-          }
+          fi
           echo "Auth OK. Your kernels:"; echo "$OUT" | head -5
 
       - name: Bundle troc package
