@@ -5,6 +5,12 @@ name: Kaggle Smoke
 
 on:
   workflow_dispatch:
+  # Self-trigger: a main-push touching this workflow re-runs the connectivity
+  # smoke test (read-only Kaggle API calls, no GPU quota consumed).
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/kaggle-smoke.yml
 
 jobs:
   smoke:
