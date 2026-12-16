@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Flatten troc.config + troc.model + a spike script into ONE file.
+"""Flatten troc.config + troc.checkpoint + troc.model + an entry script into
+ONE file.
 
 Why: `kaggle kernels push` uploads only the single `code_file` body
 (ApiSaveKernelRequest.text) — directories like troc/ never reach the kernel,
 which caused `ModuleNotFoundError: No module named 'troc'` on Kaggle.
 
-Usage: bundle_spike.py <spike.py> <out.py>
+Usage: bundle_spike.py <entry.py> <out.py>
 """
 
 from __future__ import annotations
@@ -17,31 +18,47 @@ from pathlib import Path
 
 FUTURE = "from __future__ import annotations"
 
-STRIP = [
-    r"from __future__ ",
-    r"from \.config import ",
-    r"from troc\.(model|config|checkpoint|modules) import ",
+STRIP_PATTERNS = [
+    r"from __future__ import annotations",
+    r"from \.[\w.]+ import \(.*?\)",
+    r"from \.[\w.]+ import [^\n]+",
+    r"from troc\.[\w.]+ import \(.*?\)",
+    r"from troc\.[\w.]+ import [^\n]+",
+    r"import troc(\.[\w.]+)?",
 ]
+
+CHUNKS = ["troc/config.py", "troc/checkpoint.py", "troc/model.py"]
 
 
 def strip(src: str) -> str:
-    return "\n".join(
-        line for line in src.splitlines() if not any(re.match(p, line) for p in STRIP)
-    )
+    for p in STRIP_PATTERNS:
+        src = re.sub(p, "", src, flags=re.S)
+    return src
 
 
 def main() -> None:
-    spike_path, out_path = Path(sys.argv[1]), Path(sys.argv[2])
+    entry_path, out_path = Path(sys.argv[1]), Path(sys.argv[2])
     root = Path(__file__).resolve().parent.parent
 
-    cfg = strip((root / "troc" / "config.py").read_text(encoding="utf-8"))
-    mdl = strip((root / "troc" / "model.py").read_text(encoding="utf-8"))
-    spk = strip(spike_path.read_text(encoding="utf-8"))
+    parts = [FUTURE, ""]
+    for rel in CHUNKS:
+        parts.append(strip((root / rel).read_text(encoding="utf-8")))
+        parts.append("")
+    parts.append(strip(entry_path.read_text(encoding="utf-8")))
+    text = "\n".join(parts) + "\n"
 
-    text = f"{FUTURE}\n\n{cfg}\n\n{mdl}\n\n{spk}\n"
-    ast.parse(text)  # fail loudly on any flatten mistake
+    tree = ast.parse(text)  # fail loudly on any flatten mistake
+    names: dict[str, int] = {}
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            names[node.name] = names.get(node.name, 0) + 1
+    dups = [n for n, c in names.items() if c > 1]
+    if dups:
+        raise SystemExit(f"flatten produced duplicate top-level names: {dups}")
+
     out_path.write_text(text, encoding="utf-8")
-    print(f"bundled {spike_path} + troc → {out_path} ({len(text)} bytes)")
+    print(f"bundled {entry_path.name} + {len(CHUNKS)} troc modules → "
+          f"{out_path} ({len(text)} bytes)")
 
 
 if __name__ == "__main__":

@@ -35,3 +35,4 @@ kaggle.json
 .env
 *.pem
 kernels/spike/*_full.py
+kernels/train/*_full.py

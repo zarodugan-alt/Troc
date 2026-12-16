@@ -1,7 +1,7 @@
 {
   "id": "zarodugan-alt/troc-train",
   "title": "TROC Train",
-  "code_file": "train.py",
+  "code_file": "train_full.py",
   "language": "python",
   "kernel_type": "script",
   "is_private": true,
@@ -10,5 +10,8 @@
   "dataset_sources": [],
   "competition_sources": [],
   "kernel_sources": [],
-  "keywords": ["troc", "training"]
+  "keywords": [
+    "troc",
+    "training"
+  ]
 }

@@ -284,6 +284,35 @@ class TROCTiny(nn.Module):
                 blk.ffn.cond_proj.weight.requires_grad_(enabled)
 
 
+def troc_s_config(vocab_size: int | None = None, **overrides) -> ModelConfig:
+    """TROC-S dense baseline — Phase 2 first real model (ARCH §4 tiers).
+
+    ~293M params at vocab≈32k+RESERVED: 18 layers × (4·d² + 3·d·d_ff) with
+    5:1 local:global (global_every=6 → globals at idx 5, 11, 17), GQA 16/4,
+    head_dim 64, sliding window 1024, soft-cap 20. Sized to train on a
+    single T4 (16 GB) at SEQ=2049-ish batches with bf16 autocast.
+    """
+    base = dict(
+        name="troc-s",
+        d_model=1024,
+        n_layers=18,
+        n_heads=16,
+        n_kv_heads=4,
+        head_dim=64,
+        d_ff=2730,
+        window=1024,
+        global_every=6,
+        rope_fraction=0.5,
+        vocab_size=vocab_size if vocab_size is not None else RESERVED + 32000,
+        cond_dim=64,
+        logit_softcap=20.0,
+    )
+    base.update(overrides)
+    cfg = ModelConfig(**base)
+    cfg.validate()
+    return cfg
+
+
 def tiny_config(**overrides) -> ModelConfig:
     """Small config for spikes/tests (CPU-friendly)."""
     base = dict(

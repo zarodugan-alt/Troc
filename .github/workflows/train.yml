@@ -1,0 +1,112 @@
+name: Train TROC-S
+
+# Push-triggered training dispatch: bundles troc into a single-file kernel,
+# pushes it to Kaggle (T4) with the troc-corpus-v1 dataset attached, polls,
+# and surfaces metrics/failures as annotations. GATED on the corpus dataset
+# existing — before that, the job exits cleanly without burning GPU quota.
+#
+# Full runs are normally triggered manually (workflow_dispatch) per the
+# quota cadence: GPU → TPU → WAITING_RESET → user re-triggers.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, "arena/**"]
+    paths:
+      - .github/workflows/train.yml
+      - kernels/train/**
+      - scripts/run_train.sh
+
+jobs:
+  train:
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install tooling
+        run: pip install kaggle six
+
+      - name: Prepare Kaggle credentials (token file + kaggle.json)
+        env:
+          RAW_USERNAME: ${{ secrets.KAGGLE_USERNAME }}
+          RAW_KEY: ${{ secrets.KAGGLE_KEY }}
+          RAW_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+        run: |
+          python3 - <<'PY'
+          import json, os, pathlib
+          user = (os.environ.get("RAW_USERNAME") or "").strip().strip('"').strip("'")
+          key = (os.environ.get("RAW_KEY") or "").strip().strip('"').strip("'")
+          token = (os.environ.get("RAW_TOKEN") or "").strip()
+          if key.startswith("{") or key.startswith("["):
+              try:
+                  data = json.loads(key)
+                  user = (data.get("username") or user).strip()
+                  key = (data.get("key") or key).strip()
+              except Exception as e:
+                  print(f"warning: unparsable KAGGLE_KEY: {e}")
+          kdir = pathlib.Path.home() / ".kaggle"
+          kdir.mkdir(mode=0o700, exist_ok=True)
+          written = []
+          if token or key.upper().startswith("KGAT"):
+              p = kdir / "access_token"
+              p.write_text(token or key)
+              p.chmod(0o600)
+              written.append("access_token")
+          if user and key:
+              p = kdir / "kaggle.json"
+              p.write_text(json.dumps({"username": user, "key": key}))
+              p.chmod(0o600)
+              written.append("kaggle.json")
+          if not written:
+              print("::error::no usable credentials after normalization")
+              raise SystemExit(1)
+          with open(os.environ["GITHUB_ENV"], "a") as f:
+              f.write(f"KAGGLE_USERNAME={user}\nKAGGLE_KEY={key}\n")
+          print(f"::notice::credential files written: {', '.join(written)}")
+          PY
+
+      - name: Verify credentials and drop broken access_token
+        run: |
+          set +e
+          if kaggle kernels list --mine --page-size 1 >/dev/null 2>&1; then
+            echo "::notice::auth verified as-is"; exit 0
+          fi
+          if [ -f ~/.kaggle/access_token ]; then
+            mv ~/.kaggle/access_token /tmp/at.bak
+            if kaggle kernels list --mine --page-size 1 >/dev/null 2>&1; then
+              rm -f /tmp/at.bak
+              echo "::notice::auth verified after removing invalid access_token"
+              exit 0
+            fi
+            mv /tmp/at.bak ~/.kaggle/access_token
+          fi
+          echo "::error::Kaggle auth failed with stored credentials"
+          exit 1
+
+      - name: Gate — corpus dataset must exist
+        run: |
+          set +e
+          if kaggle datasets status "$KAGGLE_USERNAME/troc-corpus-v1" >/dev/null 2>&1; then
+            echo "::notice::corpus dataset present — proceeding to train"
+            exit 0
+          fi
+          echo "::notice::troc-corpus-v1 not published yet — training skipped (run Data Fetch first)"
+          echo "skipped=true" >> "$GITHUB_ENV"
+          exit 0
+
+      - name: Bundle troc into single-file train script
+        if: env.skipped != 'true'
+        run: |
+          python3 scripts/bundle_spike.py kernels/train/train.py kernels/train/train_full.py
+          python3 -m py_compile kernels/train/train_full.py
+          ls -la kernels/train/train_full.py
+
+      - name: Push → poll → metrics (T4)
+        if: env.skipped != 'true'
+        env:
+          KAGGLE_USERNAME: ${{ secrets.KAGGLE_USERNAME }}
+          KAGGLE_KEY: ${{ secrets.KAGGLE_KEY }}
+        run: bash scripts/run_train.sh "${{ github.event.inputs.session_seconds || '10800' }}"

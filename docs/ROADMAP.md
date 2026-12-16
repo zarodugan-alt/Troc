@@ -52,11 +52,16 @@ Optimizer spike — dense (d256, 6L, d_ff512), 40 steps each:
 ## Phase 1 — Data
 - [x] Data pipeline core + tests (source registry w/ blocklist, Gutenberg
     strip/normalize/quality, MinHash dedup, fertility gate, sha256 manifest)
-- [ ] Fetch jobs (Actions, network-enabled) pulling registry sources
-- [ ] Corpus v1 (≥500M clean tokens), license manifest, fertility gate,
-    yield gate, per-language report → versioned Kaggle Dataset
+- [~] Fetch jobs (Actions, network-enabled) — `data-fetch.yml` built;
+    first corpus run in flight
+- [~] Corpus v1 → versioned Kaggle Dataset `troc-corpus-v1`
+    (clean→dedup→SentencePoint→fertility→packed uint16 shards + license
+    manifest; publish step in data-fetch.yml)
 
 ## Phase 2 — Dense baseline (TROC-S)
+- [~] Trainer built (`kernels/train/train.py`): TROC-S 264.8M, AdamW+WSD,
+    bf16 autocast, deterministic resume, heartbeat, metrics-as-annotation;
+    local kill/resume verified. First Kaggle run gated on corpus v1.
 - [ ] Train end-to-end with resume kill-test green; eval suite live;
     teacher loop running per cycle
 

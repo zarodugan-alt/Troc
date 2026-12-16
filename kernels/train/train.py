@@ -1,19 +1,29 @@
 #!/usr/bin/env python3
-"""TROC training kernel — Kaggle script kernel (Phase 0 skeleton).
+"""TROC training kernel — Phase 2 real trainer (ARCH §8).
 
-Implements the *safety machinery* that everything else depends on (ARCH §8, §13):
+Safety machinery (proven in Phase 0, unchanged):
   * backend detection (cuda x2 / tpu / cpu)
-  * quota-refusal parsing  (Kaggle API does not report remaining quota)
-  * atomic checkpoints + resume-with-offset
-  * metric heartbeat every N minutes (teacher reads partial runs)
-  * WSD-friendly step bookkeeping
+  * quota-refusal parsing (Kaggle API never reports remaining quota)
+  * atomic checkpoints + resume-with-offset (meta-last commit protocol)
+  * metric heartbeat every 10 min (teacher reads partial runs)
+  * WSD step bookkeeping
 
-The actual model/data loop is Phase 1/2 (TODO markers below); this file is
-designed to be *executed as-is* on Kaggle so the plumbing is proven before
-any GPU-hour is spent on training.
+Training loop (new):
+  * packed uint16 shards from the attached troc-corpus-v1 dataset
+  * deterministic per-step batch sampling (seed+step) → identical resume
+  * TROC-S (264.8M) or TROC-TINY (tests) via TROC_CONFIG
+  * AdamW + WSD schedule (spike-verified defaults), bf16 autocast, grad clip
+  * model-side z-loss already folded into loss by TROCTiny
 
-Kernel is internet-OFF during training: data comes from attached Kaggle
-Datasets (state lives there too — 20GB /kaggle/working is NOT the store).
+Env:
+  TROC_DATA      corpus dir containing pack_manifest.json + shards/
+                 (default: /kaggle/input/troc-corpus-v1)
+  TROC_CONFIG    troc_s (default) | tiny
+  TROC_MAX_STEPS planned total for WSD decay (default 2000)
+  TROC_SEQ / TROC_BATCH   sequence length / batch size (defaults 2048 / 2)
+
+Outputs: checkpoints under WORK/checkpoints, heartbeat.json, run_state.json,
+train_metrics.json (loss curve + throughput) — all in /kaggle/working.
 """
 
 from __future__ import annotations
@@ -30,7 +40,8 @@ from pathlib import Path
 WORK = Path("/kaggle/working") if Path("/kaggle").exists() else Path("./artifacts")
 CKPT_ROOT = WORK / "checkpoints"
 HEARTBEAT = WORK / "heartbeat.json"
-STATE_FILE = WORK / "run_state.json"          # pool/state-machine bookkeeping
+STATE_FILE = WORK / "run_state.json"
+METRICS_FILE = WORK / "train_metrics.json"
 
 HEARTBEAT_INTERVAL_S = 600                    # 10 minutes (ARCH §8)
 REFUSAL_PATTERNS = [
@@ -40,9 +51,19 @@ REFUSAL_PATTERNS = [
     "exceeded your current quota",
 ]
 
+# training knobs (env-overridable)
+SEQ = int(os.environ.get("TROC_SEQ", "2048"))
+BATCH = int(os.environ.get("TROC_BATCH", "2"))
+MAX_STEPS = int(os.environ.get("TROC_MAX_STEPS", "2000"))
+WARMUP = int(os.environ.get("TROC_WARMUP", "200"))
+BASE_LR = float(os.environ.get("TROC_LR", "3e-4"))
+CKPT_EVERY = int(os.environ.get("TROC_CKPT_EVERY", "100"))
+LOG_EVERY = int(os.environ.get("TROC_LOG_EVERY", "10"))
+SEED = int(os.environ.get("TROC_SEED", "13"))
+
 
 # --------------------------------------------------------------------------- #
-# backend + refusal detection
+# backend + refusal detection  (Phase 0 machinery — unchanged)
 # --------------------------------------------------------------------------- #
 def detect_backend() -> str:
     try:
@@ -79,9 +100,6 @@ def flip_pool(current: str) -> str:
     return order[min(order.index(current) + 1, len(order) - 1)]
 
 
-# --------------------------------------------------------------------------- #
-# run state (atomic, tiny)
-# --------------------------------------------------------------------------- #
 def read_state() -> dict:
     if STATE_FILE.is_file():
         try:
@@ -99,77 +117,274 @@ def write_state(st: dict) -> None:
 
 
 # --------------------------------------------------------------------------- #
-# main — Phase 0 proves the plumbing with a synthetic loop
+# data: packed uint16 shards → deterministic batches
 # --------------------------------------------------------------------------- #
+def find_data_dir() -> Path:
+    env = os.environ.get("TROC_DATA")
+    if env:
+        return Path(env)
+    for cand in (Path("/kaggle/input/troc-corpus-v1"), Path("data/corpus")):
+        if (cand / "pack_manifest.json").is_file():
+            return cand
+    raise FileNotFoundError(
+        "pack_manifest.json not found — attach troc-corpus-v1 or set TROC_DATA"
+    )
+
+
+class ShardPool:
+    """Cumulative token index over packed shards; deterministic per-step draws."""
+
+    def __init__(self, data_dir: Path):
+        self.dir = data_dir
+        man = json.loads((data_dir / "pack_manifest.json").read_text())
+        self.dtype = man["dtype"]
+        self.vocab_size = man["vocab_size"]
+        self.shards = man["shards"]
+        self.cum: list[int] = []
+        total = 0
+        for s in self.shards:
+            total += s["tokens"]
+            self.cum.append(total)
+        self.total_tokens = total
+        self._maps: dict[str, object] = {}
+
+    def _load(self, name: str):
+        import numpy as np
+
+        if name not in self._maps:
+            path = self.dir / "shards" / name
+            if not path.is_file():
+                path = self.dir / name
+            self._maps[name] = np.memmap(
+                path, dtype=np.dtype(self.dtype), mode="r"
+            )
+        return self._maps[name]
+
+    def batch(self, step: int) -> tuple[list[int], list[int]]:
+        """input_ids/targets for one step — pure function of (seed, step)."""
+        import bisect
+        import numpy as np
+
+        rng = np.random.default_rng(SEED * 1_000_003 + step)
+        xs: list[list[int]] = []
+        for _ in range(BATCH):
+            off = int(rng.integers(0, max(1, self.total_tokens - SEQ - 1)))
+            si = bisect.bisect_right(self.cum, off)
+            shard_off = off - (self.cum[si - 1] if si else 0)
+            arr = self._load(self.shards[si]["path"])
+            if shard_off + SEQ + 1 > len(arr):
+                shard_off = max(0, len(arr) - SEQ - 1)
+            seg = arr[shard_off: shard_off + SEQ + 1].astype("int64").tolist()
+            if len(seg) < SEQ + 1:
+                seg = seg + [1] * (SEQ + 1 - len(seg))   # pad with EOS_ID
+            xs.append(seg)
+        inputs = [row[:-1] for row in xs]
+        targets = [row[1:] for row in xs]
+        return inputs, targets
+
+
+# --------------------------------------------------------------------------- #
+# WSD schedule (warmup → stable → linear decay; ARCH §6)
+# --------------------------------------------------------------------------- #
+def wsd_lr(step: int, warmup: int, total: int, base_lr: float,
+           min_ratio: float = 0.1) -> float:
+    if step < warmup:
+        return base_lr * (step + 1) / max(1, warmup)
+    decay_start = int(total * 0.9)
+    if step < decay_start or total <= warmup:
+        return base_lr
+    # reach exactly min_ratio·base at the final step
+    t = (step - decay_start) / max(1, total - 1 - decay_start)
+    t = min(1.0, max(0.0, t))
+    return base_lr * (1 - t) + base_lr * min_ratio * t
+
+
+# --------------------------------------------------------------------------- #
+# main
+# --------------------------------------------------------------------------- #
+def build_config(pool_vocab: int):
+    from troc.model import tiny_config, troc_s_config
+
+    which = os.environ.get("TROC_CONFIG", "troc_s")
+    if which == "tiny":
+        cfg = tiny_config(vocab_size=pool_vocab)
+    else:
+        cfg = troc_s_config(vocab_size=pool_vocab)
+    cfg.validate()
+    return cfg
+
+
 def main() -> int:
+    import torch
+
     from troc.checkpoint import (
         CheckpointMeta,
+        load_state,
         recover,
         save_checkpoint,
         sweep_stale_tmp,
         write_heartbeat,
     )
-    from troc.config import ModelConfig
 
     backend = detect_backend()
     st = read_state()
-    cfg = ModelConfig(name="troc-tiny", d_model=128, n_layers=4, n_heads=4,
-                      n_kv_heads=2, head_dim=32, d_ff=256, window=64,
-                      global_every=2)
-    cfg.validate()
+    data_dir = find_data_dir()
+    pool = ShardPool(data_dir)
+    cfg = build_config(pool.vocab_size)
+    print(f"[data] {data_dir} · {pool.total_tokens} tokens · "
+          f"{len(pool.shards)} shards · vocab {pool.vocab_size}")
+    print(f"[config] {cfg.name} d={cfg.d_model} L={cfg.n_layers} "
+          f"backend={backend} seq={SEQ} batch={BATCH}")
 
     sweep_stale_tmp(CKPT_ROOT)
+    from troc.model import TROCTiny
+
+    model = TROCTiny(cfg)
+    if torch.cuda.is_available():
+        model = model.cuda()
+    opt = torch.optim.AdamW(model.parameters(), lr=BASE_LR,
+                            betas=(0.9, 0.95), weight_decay=0.1)
+
     resumed = recover(CKPT_ROOT)
+    step0 = 0
     if resumed:
-        st["step"] = resumed[1].step
-        st["tokens_seen"] = resumed[1].tokens_seen
+        ckpt_dir, meta = resumed
+        state = load_state(ckpt_dir, map_location="cpu")
+        model.load_state_dict(state["model"])
+        opt.load_state_dict(state["opt"])   # casts state onto param device
+        step0 = meta.step
+        st["step"] = meta.step
+        st["tokens_seen"] = meta.tokens_seen
         st["resumes"] = st.get("resumes", 0) + 1
-        print(f"[resume] continuing from step {resumed[1].step} ({resumed[1].backend})")
+        print(f"[resume] step {meta.step} tokens {meta.tokens_seen} "
+              f"backend {meta.backend}")
     else:
         print("[resume] no checkpoint — starting fresh")
 
-    # ---- Phase 1/2 TODO: real dataloader (packed shards from attached
-    #      datasets) + TROC model + WSD optimizer. Until then we exercise the
-    #      machinery with a synthetic loop that runs on CPU in seconds.
-    try:
-        import torch
-
-        have_torch = True
-    except Exception:
-        have_torch = False
-
-    t0 = time.time()
+    use_amp = backend.startswith("cuda")
+    amp_dtype = torch.bfloat16
+    loss_history: list[list[float]] = []
+    last_loss: float | None = None
+    t_start = time.time()
+    tokens_start = st.get("tokens_seen", 0)
     last_hb = 0.0
-    step = st["step"]
-    for step in range(st["step"] + 1, st["step"] + 5):     # tiny synthetic loop
-        # ---- train step placeholder ------------------------------------
-        loss = 2.0 / step if have_torch else 2.0
+    last_ckpt_t = t_start
+
+    model.train()
+    for step in range(step0 + 1, MAX_STEPS + 1):
+        lr = wsd_lr(step, WARMUP, MAX_STEPS, BASE_LR)
+        for g in opt.param_groups:
+            g["lr"] = lr
+
+        inputs, targets = pool.batch(step)
+        x = torch.tensor(inputs, dtype=torch.long)
+        y = torch.tensor(targets, dtype=torch.long)
+        if torch.cuda.is_available():
+            x, y = x.cuda(), y.cuda()
+
+        with torch.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
+            out = model(x, targets=y)
+        loss = out["loss"]
+        opt.zero_grad(set_to_none=True)
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+        opt.step()
+
         st["step"] = step
-        st["tokens_seen"] = st.get("tokens_seen", 0) + 512
+        st["tokens_seen"] = st.get("tokens_seen", 0) + BATCH * SEQ
+        last_loss = float(loss.detach())
 
-        # checkpoint every step in Phase 0 (production: every N + every T min)
-        save_checkpoint(
-            CKPT_ROOT / f"ckpt-{step:06d}",
-            CheckpointMeta(step=step, tokens_seen=st["tokens_seen"],
-                           config_hash=cfg.compute_hash(),
-                           git_sha=os.environ.get("GITHUB_SHA", "local"),
-                           backend=backend, loss=float(loss)),
-            state={"model": None} if not have_torch else None,
-        )
+        if step % LOG_EVERY == 0 or step == 1:
+            lv = last_loss
+            loss_history.append([step, round(lv, 5)])
+            dt = time.time() - t_start
+            tok_s = (st["tokens_seen"] - tokens_start) / max(dt, 1e-9)
+            mem = (torch.cuda.max_memory_allocated() / 1e9
+                   if torch.cuda.is_available() else 0.0)
+            print(f"step={step} loss={lv:.4f} lr={lr:.2e} "
+                  f"tok/s={tok_s:.0f} vram={mem:.2f}GB", flush=True)
 
-        if time.time() - last_hb >= HEARTBEAT_INTERVAL_S or step == st["step"]:
+        now = time.time()
+        if step % CKPT_EVERY == 0 or now - last_ckpt_t >= 1800:
+            save_checkpoint(
+                CKPT_ROOT / f"ckpt-{step:07d}",
+                CheckpointMeta(
+                    step=step,
+                    tokens_seen=st["tokens_seen"],
+                    config_hash=cfg.compute_hash(),
+                    git_sha=os.environ.get("GITHUB_SHA", "local"),
+                    backend=backend,
+                    loss=float(loss.detach()),
+                ),
+                state={
+                    "model": model.state_dict(),
+                    "opt": opt.state_dict(),
+                    "config": cfg.to_dict(),
+                },
+            )
+            # prune old checkpoints: keep the two newest
+            _prune_ckpts(keep=2)
+            last_ckpt_t = now
+
+        if now - last_hb >= HEARTBEAT_INTERVAL_S:
             write_heartbeat(HEARTBEAT, {
-                "step": step, "loss": float(loss), "backend": backend,
-                "pool": st["pool"], "tokens_seen": st["tokens_seen"],
+                "step": step,
+                "loss": float(loss.detach()),
+                "backend": backend,
+                "pool": st["pool"],
+                "tokens_seen": st["tokens_seen"],
                 "config_hash": cfg.compute_hash(),
+                "lr": lr,
             })
-            last_hb = time.time()
-        time.sleep(0.05)
+            write_state(st)
+            last_hb = now
 
+    # ---- final artifacts ---------------------------------------------------- #
+    wall = time.time() - t_start
+    metrics = {
+        "config": cfg.to_dict(),
+        "backend": backend,
+        "steps": [step0, MAX_STEPS],
+        "tokens_seen": st["tokens_seen"],
+        "wall_seconds": round(wall, 1),
+        "tokens_per_s": round((st["tokens_seen"] - tokens_start) / max(wall, 1e-9), 1),
+        "loss_history": loss_history[-200:],
+        "final_loss": last_loss,
+        "torch": torch.__version__,
+        "seq": SEQ,
+        "batch": BATCH,
+        "base_lr": BASE_LR,
+        "warmup": WARMUP,
+    }
+    from troc.checkpoint import atomic_write_json
+
+    atomic_write_json(METRICS_FILE, metrics)
+    # single-line metrics for run_train.sh → GitHub annotation
+    compact = {k: metrics[k] for k in (
+        "backend", "steps", "tokens_seen", "wall_seconds", "tokens_per_s",
+        "final_loss", "seq", "batch", "base_lr")}
+    compact["loss_tail"] = metrics["loss_history"][-30:]
+    print("TRAIN_METRICS_JSON:" + json.dumps(compact, separators=(",", ":")))
+    write_heartbeat(HEARTBEAT, {
+        "step": MAX_STEPS, "loss": metrics["final_loss"], "backend": backend,
+        "pool": st["pool"], "tokens_seen": st["tokens_seen"],
+        "config_hash": cfg.compute_hash(), "status": "complete",
+    })
     write_state(st)
-    print(f"[done] step={st['step']} backend={backend} pool={st['pool']} "
-          f"wall={time.time() - t0:.1f}s")
+    print(f"[done] step={MAX_STEPS} loss={metrics['final_loss']} "
+          f"tok/s={metrics['tokens_per_s']} wall={wall:.0f}s")
     return 0
+
+
+def _prune_ckpts(keep: int = 2) -> None:
+    if not CKPT_ROOT.is_dir():
+        return
+    ckpts = sorted(p for p in CKPT_ROOT.iterdir()
+                   if p.is_dir() and p.name.startswith("ckpt-"))
+    for old in ckpts[:-keep]:
+        for f in old.iterdir():
+            f.unlink()
+        old.rmdir()
 
 
 if __name__ == "__main__":
@@ -178,8 +393,6 @@ if __name__ == "__main__":
     except SystemExit:
         raise
     except Exception:
-        # Quota refusal would surface here from kaggle-side calls in Phase 1;
-        # a crash must still leave a parseable heartbeat for the teacher.
         try:
             from troc.checkpoint import write_heartbeat
 
