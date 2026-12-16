@@ -63,15 +63,18 @@ for i in $(seq 1 "$POLL_MAX"); do
   case "$LOW" in
     *complete*|*success*) break ;;
     *status_cmd_failed*|*not*found*|*error*|*fail*|*cancel*|*dead*)
-      LOGS=$(kaggle kernels logs "$FULL" 2>&1 | tail -80 || true)
+      sleep 8   # let the final traceback flush into the log stream
+      LOGS=$(kaggle kernels logs "$FULL" 2>&1 | tail -300 || true)
       {
         echo "### ❌ training kernel failed: ${FULL}"
         echo '```'
         echo "$LOGS"
         echo '```'
       } >> "$GITHUB_STEP_SUMMARY"
-      echo "::error::train kernel ${FULL} failed — log tail:"
-      echo "$LOGS" | tail -25 | sed 's/^/::error::train-log: /'
+      echo "::error::train kernel ${FULL} failed — exception lines:"
+      echo "$LOGS" | grep -iE 'error|exception|memory|killed|assert' \
+        | grep -v 'train-log' | tail -8 | sed 's/^/::error::kernel-err: /'
+      echo "$LOGS" | tail -12 | sed 's/^/::error::train-log: /'
       exit 1 ;;
   esac
 done
