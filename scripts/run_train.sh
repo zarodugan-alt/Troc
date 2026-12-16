@@ -78,69 +78,63 @@ print(f"metadata id → {full}; title → {meta['title']}; dataset → {corpus};
       f"pool → {pool}")
 PY
 
-# ---- pre-push: wait for a stale QUEUED TPU session to release the slot --- #
+# ---- pre-push: never stomp an in-flight QUEUED request ------------------- #
 # Kaggle allows ONE batch TPU session per account ("Maximum batch TPU
-# session count of 1 reached"); an earlier queued push blocks new ones.
+# session count of 1 reached"). If OUR slug is already QUEUED, that request
+# IS the training job: pushing again is rejected anyway, and deleting it
+# resets the queue we are waiting on (self-sabotage). Wait instead — the
+# poll below owns the queue clock. TROC_SLOT_RESET=1 = last-resort delete
+# of a never-run kernel (checkpoint-guarded) when a queue looks abandoned.
 PRE=$(kaggle kernels status "$FULL" 2>&1 || true)
 echo "[pre-push] ${FULL}: ${PRE}"
+SKIP_PUSH=0
 if echo "$PRE" | grep -qi "queued"; then
-  echo "::notice::stale QUEUED session on ${FULL} — waiting up to 45min for the TPU slot (quota untouched while queued)"
-  for j in $(seq 1 45); do
-    sleep 60
-    PRE=$(kaggle kernels status "$FULL" 2>&1 || true)
-    echo "  [slot ${j}min] ${PRE}"
-    echo "$PRE" | grep -qi "queued" || break
-  done
-  if echo "$PRE" | grep -qi "queued"; then
-    # Slot holder is our own never-run kernel's stale queue (Kaggle has no
-    # session-kill in the CLI). Reset = delete the kernel — but ONLY when
-    # it carries no checkpoints (working storage dies with the kernel).
+  if [ "${TROC_SLOT_RESET:-0}" = "1" ]; then
     FILES=$(kaggle kernels files "$FULL" 2>&1 || true)
     echo "[slot-reset] files: $(echo "$FILES" | tr '\n' '|' | cut -c1-300)"
     if echo "$FILES" | grep -qE "state\.pt|meta\.json|ckpt-"; then
-      echo "::error::TPU slot held AND ${FULL} has checkpoint files — refusing auto-delete (would destroy resume state). Free the session via the Kaggle UI, then re-run."
+      echo "::error::TROC_SLOT_RESET=1 but ${FULL} has checkpoint files — refusing delete (would destroy resume state)."
       exit 1
     fi
-    echo "::notice::no checkpoints on ${FULL} — deleting it to release the stale TPU queue"
-    if kaggle kernels delete "$FULL" -y; then
-      sleep 15
-      echo "::notice::deleted — pushing a fresh kernel into the freed slot"
-    else
-      echo "::error::kernels delete failed — cannot release the TPU slot"
-      exit 1
-    fi
+    echo "::notice::TROC_SLOT_RESET=1 — deleting never-run ${FULL} to release the stale queue"
+    kaggle kernels delete "$FULL" -y \
+      || { echo "::error::kernels delete failed"; exit 1; }
+    sleep 15
   else
-    echo "::notice::slot clear — pushing"
+    SKIP_PUSH=1
+    echo "::notice::${FULL} already QUEUED (in-flight request) — waiting WITHOUT push; queue clock runs in the poll below"
   fi
 fi
 
 # ---- push (this also STARTS the run) ------------------------------------- #
-echo "Pushing ${FULL} (${ACCEL}, session ${SESSION_S}s)…"
-set +e
-PUSH_OUT=""
-PUSH_CODE=1
-for attempt in $(seq 1 31); do
-  PUSH_OUT=$(kaggle kernels push -p "$DIR" --accelerator "$ACCEL" -t "$SESSION_S" 2>&1)
-  PUSH_CODE=$?
-  if echo "$PUSH_OUT" | grep -q "Maximum batch TPU session count"; then
-    echo "::notice::TPU slot busy at push (attempt ${attempt}/31) — waiting 60s"
-    sleep 60
-    continue
+if [ "$SKIP_PUSH" -eq 0 ]; then
+  echo "Pushing ${FULL} (${ACCEL}, session ${SESSION_S}s)…"
+  set +e
+  PUSH_OUT=""
+  PUSH_CODE=1
+  for attempt in $(seq 1 31); do
+    PUSH_OUT=$(kaggle kernels push -p "$DIR" --accelerator "$ACCEL" -t "$SESSION_S" 2>&1)
+    PUSH_CODE=$?
+    if echo "$PUSH_OUT" | grep -q "Maximum batch TPU session count"; then
+      echo "::notice::TPU slot busy at push (attempt ${attempt}/31) — waiting 60s"
+      sleep 60
+      continue
+    fi
+    break
+  done
+  set -e
+  echo "$PUSH_OUT"
+  echo "::notice::push exit=${PUSH_CODE} → $(echo "$PUSH_OUT" | tr '\n' '|' | cut -c1-500)"
+  if [ "$PUSH_CODE" -ne 0 ]; then
+    echo "::error::kaggle kernels push failed for ${FULL}: $(echo "$PUSH_OUT" | head -5 | tr '\n' '|')"
+    exit "$PUSH_CODE"
   fi
-  break
-done
-set -e
-echo "$PUSH_OUT"
-echo "::notice::push exit=${PUSH_CODE} → $(echo "$PUSH_OUT" | tr '\n' '|' | cut -c1-500)"
-if [ "$PUSH_CODE" -ne 0 ]; then
-  echo "::error::kaggle kernels push failed for ${FULL}: $(echo "$PUSH_OUT" | head -5 | tr '\n' '|')"
-  exit "$PUSH_CODE"
-fi
-LIST_OUT=$(kaggle kernels list --mine --page-size 5 2>&1 || true)
-echo "::notice::my kernels after push → $(echo "$LIST_OUT" | tr '\n' '|' | cut -c1-400)"
-if echo "$PUSH_OUT" | grep -qi "quota"; then
-  echo "::error::Quota exhausted → WAITING_RESET (weekly reset ~Sat 00:00 UTC)"
-  exit 3
+  LIST_OUT=$(kaggle kernels list --mine --page-size 5 2>&1 || true)
+  echo "::notice::my kernels after push → $(echo "$LIST_OUT" | tr '\n' '|' | cut -c1-400)"
+  if echo "$PUSH_OUT" | grep -qi "quota"; then
+    echo "::error::Quota exhausted → WAITING_RESET (weekly reset ~Sat 00:00 UTC)"
+    exit 3
+  fi
 fi
 
 # ---- poll status ---------------------------------------------------------- #
@@ -149,7 +143,7 @@ fi
 # (observed: 3h stuck QUEUED, quota untouched) — the queue gets its own
 # grace clock and the session budget starts only once RUNNING.
 echo "Polling ${FULL}…"
-QUEUE_GRACE_MIN=$(( (${QUEUE_GRACE_S:-5400} + 59) / 60 ))   # default 90 min
+QUEUE_GRACE_MIN=$(( (${QUEUE_GRACE_S:-7200} + 59) / 60 ))   # default 120 min
 SESSION_MIN=$(( (SESSION_S + 59) / 60 ))
 POLL_MAX=$(( QUEUE_GRACE_MIN + SESSION_MIN + 5 ))
 STATUS=""
