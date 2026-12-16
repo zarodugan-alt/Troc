@@ -353,3 +353,20 @@ def test_config_validation_extras():
         ModelConfig(mtp_heads=9).validate()
     with pytest.raises(ValueError, match="rope_scaling"):
         ModelConfig(rope_scaling="linear").validate()
+
+
+def test_troc1_trainer_config_fits_tpu_envelope():
+    """troc1-mid is the Kaggle TPU trainer config (ARCH §8 RUN_TPU):
+    ~372M total → AdamW fp32 (16 B/param: weights+grads+2 moments)
+    ≈ 6 GB, inside one v5e-8 chip's 16 GB HBM."""
+    from troc.backbone import troc1_config
+
+    cfg = troc1_config()
+    cfg.validate()
+    assert cfg.mla_latent_dim > 0 and cfg.mtp_heads == 2   # real TROC1 shape
+    with torch.device("meta"):
+        m = TROC1(cfg)
+    rep = m.param_report()
+    assert 3.4e8 <= rep["total"] <= 4.3e8, rep["total"]
+    assert 1.7e8 <= rep["active"] <= 2.7e8, rep["active"]
+    assert rep["total"] * 16 <= 7.5e9          # optimizer state < 7.5 GB

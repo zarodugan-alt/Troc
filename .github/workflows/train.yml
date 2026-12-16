@@ -9,13 +9,14 @@ name: Train TROC-S
 # quota cadence: GPU → TPU → WAITING_RESET → user re-triggers.
 
 on:
+  # Dispatch-only by design: a push touching kernels/train/** must NEVER
+  # auto-burn GPU quota. Quota is spent only via explicit dispatch
+  # (see train-tpu.yml for the TPU pool — also dispatch-only).
   workflow_dispatch:
-  push:
-    branches: [main, "arena/**"]
-    paths:
-      - .github/workflows/train.yml
-      - kernels/train/**
-      - scripts/run_train.sh
+
+concurrency:
+  group: troc-train
+  cancel-in-progress: false
 
 jobs:
   train:

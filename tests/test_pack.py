@@ -128,6 +128,37 @@ def test_shardpool_deterministic_batches(tmp_path, sp):
     assert a_tg[0][:-1] == a_in[0][1:]
 
 
+def test_shardpool_rank_streams_deterministic(tmp_path, sp):
+    """TPU replicas each draw their own stream: (seed, step, rank) is a
+    pure function — same rank resumes identically, ranks differ."""
+    mod = _load_train_module()
+    seqs = [encode_doc(sp, d) for d in SAMPLE_DOCS[:60]]
+    pack_sequences(seqs, tmp_path / "shards", vocab_size_for(sp),
+                   shard_tokens=4000)
+    pool = mod.ShardPool(tmp_path)
+    mod.SEQ, mod.BATCH, mod.SEED = 64, 2, 7   # isolate from env defaults
+
+    r0a, _ = pool.batch(42, rank=0)
+    r0b, _ = pool.batch(42, rank=0)
+    r1, _ = pool.batch(42, rank=1)
+    assert r0a == r0b            # same (step, rank) → identical (resume-safe)
+    assert r1 != r0a             # replicas draw different rows
+    assert all(len(r) == 64 for r in r1)
+
+
+def test_trainer_scores_unshifted_targets():
+    """Regression guard for the t+2 bug: models shift inside forward
+    (ARCH §7 next-token), so the kernel must call model(x, targets=x).
+    A pre-shifted targets pair would train on t+2 — never reintroduce."""
+    import inspect
+
+    mod = _load_train_module()
+    src = inspect.getsource(mod.train_loop)
+    assert "targets=x" in src
+    assert "targets=y" not in src
+    assert "pool.batch(step, rank=rank)" in src   # per-replica data streams
+
+
 def test_refusal_and_pool_flip():
     mod = _load_train_module()
     assert mod.parse_refusal("Error: maximum weekly gpu quota exceeded") == "gpu"

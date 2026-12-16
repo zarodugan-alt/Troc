@@ -2,7 +2,15 @@
 # Push the TROC training kernel to Kaggle (push TRIGGERS the run), poll until
 # done, surface metrics/failures as GitHub annotations.
 #
-# usage: run_train.sh <session-seconds>
+# usage: run_train.sh <session-seconds> [pool]
+#   pool: gpu (default, slug troc-s-001, T4) | tpu (slug troc1-tpu-001,
+#         TpuV5E8 — Kaggle's 2026 TPU shape; the retired TPUv3-8 is silently
+#         substituted server-side, so we request the current name directly).
+#
+# Quota preflight: `kaggle quota` reports exact remaining GPU/TPU hours.
+# If the pool's remaining hours < session hours → exit 3 WAITING_RESET
+# (the workflow stops instead of burning a refused push). Refusal parsing
+# after push stays as a fallback for older CLIs.
 #
 # Why no output fetch: checkpoints (GBs) stay in /kaggle/working — Kaggle
 # persists that per-kernel, so a re-run RESUMES from the newest checkpoint
@@ -12,12 +20,43 @@
 set -euo pipefail
 
 SESSION_S="${1:-10800}"
+POOL="${2:-gpu}"
 DIR="kernels/train"
 META_SRC="kernel-metadata.json"
 OWNER="${KAGGLE_USERNAME:?KAGGLE_USERNAME not set}"
-SLUG="troc-s-001"
+case "$POOL" in
+  tpu) SLUG="troc1-tpu-001"; ACCEL="TpuV5E8"; QUOTA_KEY="TPU" ;;
+  gpu) SLUG="troc-s-001";    ACCEL="NvidiaTeslaT4"; QUOTA_KEY="GPU" ;;
+  *) echo "::error::unknown pool '${POOL}' (use gpu|tpu)"; exit 2 ;;
+esac
 FULL="${OWNER}/${SLUG}"
 CORPUS_REF="${OWNER}/troc-corpus-v1"
+
+# ---- quota preflight: exact remaining hours, no guessing ------------------ #
+QUOTA_OUT=$(kaggle quota 2>&1 || true)
+echo "$QUOTA_OUT" | sed 's/^/[quota] /'
+echo "$QUOTA_OUT" | grep -iE "$QUOTA_KEY" | head -3 \
+  | sed 's/^/::notice::quota /' || true
+REMAIN_H=$(printf '%s' "$QUOTA_OUT" | python3 -c '
+import re, sys
+pool = sys.argv[1]
+t = sys.stdin.read()
+# table row: <POOL> [used]h [remaining]h [total]h  (borders tolerated)
+m = re.search(rf"{pool}[^0-9]*([\d.]+)h[^0-9]*([\d.]+)h[^0-9]*([\d.]+)h", t, re.I)
+print(m.group(2) if m else "")
+' "$QUOTA_KEY" || echo "")
+SESSION_H=$(python3 -c "import sys; print(f'{int(sys.argv[1])/3600:.2f}')" "$SESSION_S")
+if [ -n "$REMAIN_H" ]; then
+  NEED=$(python3 -c "print(float('$SESSION_H') + 0.25)")
+  if python3 -c "import sys; sys.exit(0 if float('$REMAIN_H') >= float('$NEED') else 1)"; then
+    echo "[quota] $QUOTA_KEY remaining=${REMAIN_H}h ≥ session ${SESSION_H}h + 0.25h ✓"
+  else
+    echo "::error::WAITING_RESET — $QUOTA_KEY remaining ${REMAIN_H}h < session ${SESSION_H}h. Weekly reset ~Sat 00:00 UTC."
+    exit 3
+  fi
+else
+  echo "::warning::could not parse '$QUOTA_KEY' remaining from kaggle quota — proceeding (push refusal is the fallback detector)"
+fi
 
 # ---- generate kernel-metadata.json: correct owner + attached corpus ------- #
 python3 - "$DIR" "$META_SRC" "$FULL" "$CORPUS_REF" <<'PY'
@@ -31,9 +70,9 @@ print(f"metadata id → {full}; dataset → {corpus}")
 PY
 
 # ---- push (this also STARTS the run) ------------------------------------- #
-echo "Pushing ${FULL} (T4, session ${SESSION_S}s)…"
+echo "Pushing ${FULL} (${ACCEL}, session ${SESSION_S}s)…"
 set +e
-PUSH_OUT=$(kaggle kernels push -p "$DIR" --accelerator NvidiaTeslaT4 -t "$SESSION_S" 2>&1)
+PUSH_OUT=$(kaggle kernels push -p "$DIR" --accelerator "$ACCEL" -t "$SESSION_S" 2>&1)
 PUSH_CODE=$?
 set -e
 echo "$PUSH_OUT"

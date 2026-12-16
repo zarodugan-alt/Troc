@@ -27,7 +27,12 @@ STRIP_PATTERNS = [
     r"import troc(\.[\w.]+)?",
 ]
 
-CHUNKS = ["troc/config.py", "troc/checkpoint.py", "troc/model.py"]
+CHUNKS = [
+    "troc/config.py",
+    "troc/checkpoint.py",
+    "troc/model.py",
+    "troc/backbone.py",   # after model.py — imports Attention/Block from it
+]
 
 
 def strip(src: str) -> str:

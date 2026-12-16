@@ -817,3 +817,50 @@ def troc_m_config(vocab_size: int | None = None, **overrides) -> ModelConfig:
     cfg = ModelConfig(**base)
     cfg.validate()
     return cfg
+
+
+def troc1_config(vocab_size: int | None = None, **overrides) -> ModelConfig:
+    """TROC1-mid — the TPU trainer config (ARCH §3 structure, sized to fit
+    ONE TPU v5e-8 chip with AdamW fp32: ≈372M total → ~6 GB optimizer+weights
+    on 16 GB HBM, gradient-checkpointed).
+
+    Same architecture class as the flagship (MLA global layers + chunk
+    summaries + MoE + MTP), just narrower/shaller:
+      d=768, L=24, 8 experts top-2 (d_ff 512) + shared 1024, MTP=2.
+    Verified envelope (meta test): total 3.4–4.3e8, active 1.7–2.7e8.
+    """
+    n_experts = overrides.pop("n_experts", 8)
+    expert_groups = overrides.pop("expert_groups", None) or derive_expert_groups(
+        n_experts
+    )
+    base = dict(
+        name="troc1-mid",
+        d_model=768,
+        n_layers=24,
+        n_heads=12,
+        n_kv_heads=4,
+        head_dim=64,
+        d_ff=2048,
+        window=4096,
+        global_every=6,
+        rope_fraction=0.5,
+        qk_norm=True,
+        logit_softcap=30.0,
+        moe_enabled=True,
+        n_experts=n_experts,
+        top_k=2,
+        expert_d_ff=512,
+        shared_d_ff=1024,
+        expert_groups=expert_groups,
+        cond_dim=64,
+        vocab_size=vocab_size if vocab_size is not None else RESERVED + 32000,
+        mtp_heads=2,
+        mtp_loss_w=0.3,
+        mla_latent_dim=256,
+        chunk_size=64,
+        indexer_every=4,
+    )
+    base.update(overrides)
+    cfg = ModelConfig(**base)
+    cfg.validate()
+    return cfg
