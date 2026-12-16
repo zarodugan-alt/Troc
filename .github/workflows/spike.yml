@@ -14,7 +14,9 @@ on:
     paths:
       - .github/workflows/spike.yml
       - scripts/run_spike.sh
+      - scripts/bundle_spike.py
       - kernels/spike/**
+      - troc/**
 
 concurrency:
   group: kaggle-spike
