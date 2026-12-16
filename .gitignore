@@ -34,3 +34,4 @@ metrics/
 kaggle.json
 .env
 *.pem
+kernels/spike/*_full.py
