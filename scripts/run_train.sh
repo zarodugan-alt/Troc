@@ -20,7 +20,8 @@
 
 set -euo pipefail
 
-SESSION_S="${1:-10800}"
+SESSION_S="${1:-43200}"        # Kaggle session cap (-t); GPU max = 12h
+POLL_BUDGET_S="${2:-13500}"    # watcher budget; ≤225 min to fit the GH job
 DIR="kernels/train"
 META_SRC="kernel-metadata.json"
 OWNER="${KAGGLE_USERNAME:?KAGGLE_USERNAME not set}"
@@ -30,7 +31,7 @@ CORPUS_REF="${OWNER}/troc-corpus-v1"
 
 # Heartbeat BEFORE any network call: this repo has a history of silent kaggle
 # CLI hangs ("3h of silent unknown"), so the first annotation must land first.
-echo "::notice::run_train v2 start — session ${SESSION_S}s, kernel ${FULL}"
+echo "::notice::run_train v2 start — session ${SESSION_S}s, poll budget ${POLL_BUDGET_S}s, kernel ${FULL}"
 
 # Every kaggle call gets a wall-clock timeout: status/list 60s, push 300s,
 # logs 180s. `timeout` exits 124 — callers treat that as failure, never hang.
@@ -62,11 +63,11 @@ fetch_logs() {
 # ---- compact single-line annotation from log text ------------------------- #
 emit_progress() {  # $1 = log text, $2 = notice|error, $3 = prefix
   local lines eval_line
-  eval_line=$(echo "$1" | grep "EVAL_PPL_JSON:" | tail -1)
-  lines=$( { echo "$1" | grep -E "step=[0-9]+ loss=" | tail -6
+  eval_line=$(echo "$1" | grep "EVAL_PPL_JSON:" | tail -1 || true)
+  lines=$( { echo "$1" | grep -E "step=[0-9]+ loss=" | tail -6 || true
              [ -n "$eval_line" ] && { echo "--- held-out ppl ---"; echo "$eval_line"; }
              echo "--- errors ---"
-             echo "$1" | grep -iE "error|exception|out of memory|killed|assert|refus" | tail -6
+             echo "$1" | grep -iE "error|exception|out of memory|killed|assert|refus" | tail -6 || true
            } | tr '\n' '|' )
   echo "::$2::$3 $(echo "$lines" | cut -c1-3500)"
 }
@@ -112,7 +113,7 @@ fi
 # ---- poll status ---------------------------------------------------------- #
 # `kaggle kernels status` prints '<slug> has status "KernelWorkerStatus.X"'
 echo "Polling ${FULL}…"
-POLL_MAX=$(( (SESSION_S + 59) / 60 ))
+POLL_MAX=$(( (POLL_BUDGET_S + 59) / 60 ))
 [ "$POLL_MAX" -gt 225 ] && POLL_MAX=225   # GitHub job budget (240 min) headroom
 STATUS=""
 for i in $(seq 1 "$POLL_MAX"); do
@@ -166,16 +167,16 @@ esac
 
 # ---- success: pull metrics line out of the kernel logs -------------------- #
 LOGS=$(fetch_logs)
-METRIC_LINE=$(echo "$LOGS" | grep "TRAIN_METRICS_JSON:" | tail -1 | cut -d: -f2-)
+METRIC_LINE=$(echo "$LOGS" | grep "TRAIN_METRICS_JSON:" | tail -1 | cut -d: -f2- || true)
 if [ -n "$METRIC_LINE" ]; then
   echo "::notice::train metrics → ${METRIC_LINE}"
 else
   echo "::warning::kernel succeeded but produced no TRAIN_METRICS_JSON line"
 fi
-EVAL_LINE=$(echo "$LOGS" | grep "EVAL_PPL_JSON:" | tail -1 | cut -d: -f2-)
+EVAL_LINE=$(echo "$LOGS" | grep "EVAL_PPL_JSON:" | tail -1 | cut -d: -f2- || true)
 if [ -n "$EVAL_LINE" ]; then
   echo "::notice::held-out ppl → ${EVAL_LINE}"
 fi
-HB=$(echo "$LOGS" | grep -E "step=[0-9]+ loss=" | tail -3)
+HB=$(echo "$LOGS" | grep -E "step=[0-9]+ loss=" | tail -3 || true)
 { echo "### ✅ ${FULL}"; echo '```'; echo "$HB"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
 echo "Training run complete."

@@ -114,4 +114,4 @@ jobs:
           TROC_SEQ: ${{ vars.TROC_SEQ || '2048' }}
           TROC_BATCH: ${{ vars.TROC_BATCH || '1' }}
           TROC_CKPT_EVERY: ${{ vars.TROC_CKPT_EVERY || '100' }}
-        run: bash scripts/run_train.sh "${{ github.event.inputs.session_seconds || '10800' }}"
+        run: bash scripts/run_train.sh "${{ github.event.inputs.session_seconds || '43200' }}"
