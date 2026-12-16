@@ -24,6 +24,7 @@ import sys
 import time
 from collections import defaultdict
 from pathlib import Path
+from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from troc.data.clean import (  # noqa: E402
@@ -42,6 +43,7 @@ from troc.data.pack import (  # noqa: E402
     train_tokenizer,
     vocab_size_for,
 )
+from troc.data.split import held_out_split  # noqa: E402
 
 
 def log(msg: str) -> None:
@@ -86,6 +88,8 @@ def main() -> int:
     ap.add_argument("--seed", type=int, default=13)
     ap.add_argument("--max-docs", type=int, default=0, help="0 = no cap")
     ap.add_argument("--fertility-max-cpt", type=float, default=6.0)
+    ap.add_argument("--eval-frac", type=float, default=0.01,
+                    help="per-language held-out fraction for eval/ shards")
     args = ap.parse_args()
 
     rng = random.Random(args.seed)
@@ -131,13 +135,20 @@ def main() -> int:
     rng.shuffle(all_docs)
     if args.max_docs:
         all_docs = all_docs[: args.max_docs]
+
+    # ---- held-out split (post-dedup, doc-level, hash-stable) --------------- #
+    train_docs, eval_docs = held_out_split(
+        all_docs, frac=args.eval_frac, seed=args.seed)
+    eval_keys = {id(d) for d in eval_docs}
+    log(f"[build] split: train={len(train_docs)} eval={len(eval_docs)} "
+        f"({args.eval_frac:.1%} target, per-language)")
     log(f"[build] languages: "
         + ", ".join(f"{k}:{len(v)}" for k, v in sorted(by_lang.items())))
 
-    # ---- tokenizer --------------------------------------------------------- #
+    # ---- tokenizer (train split only — eval stays unseen) ------------------ #
     tok_path = out_dir / "tokenizer"
-    sample_pool = all_docs if len(all_docs) <= args.tokenizer_sample else (
-        rng.sample(all_docs, args.tokenizer_sample)
+    sample_pool = train_docs if len(train_docs) <= args.tokenizer_sample else (
+        rng.sample(train_docs, args.tokenizer_sample)
     )
     log(f"[build] training SentencePiece (vocab≤{args.vocab}, "
         f"sample={len(sample_pool)} docs)")
@@ -145,9 +156,9 @@ def main() -> int:
                     vocab_size=args.vocab)
     sp = load_tokenizer(str(tok_path) + ".model")
 
-    # ---- fertility gate ---------------------------------------------------- #
+    # ---- fertility gate (train split — validates what we learn from) ------- #
     fert_docs: dict[str, list[str]] = defaultdict(list)
-    for d in all_docs[:8000]:
+    for d in train_docs[:8000]:
         fert_docs[d.get("lang") or "und"].append(d["_text"][:8000])
     report = fertility_report(dict(fert_docs),
                               tokenizer=lambda t: sp.encode(t, out_type=int))
@@ -162,16 +173,57 @@ def main() -> int:
         # still pack (we want the data), but surface loudly for the teacher
         log("::warning::fertility gate FAILED — see reports/fertility.json")
 
-    # ---- encode + pack ----------------------------------------------------- #
+    # ---- encode + pack (TRAIN split only) ---------------------------------- #
     log("[build] encoding + packing shards …")
     def seqs():
-        for d in all_docs:
+        for d in train_docs:
             yield encode_doc(sp, d["_text"])
 
     manifest = pack_sequences(seqs(), shards_dir, vocab_size_for(sp),
                               shard_tokens=args.shard_tokens)
     stats = corpus_stats(manifest)
     log(f"[build] packed: {stats}")
+
+    # ---- pack EVAL split per language (ignored by the trainer: it reads
+    # pack_manifest.json only, so eval tokens can never enter training) ------ #
+    eval_summary: dict[str, Any] = {"docs": len(eval_docs), "frac": args.eval_frac,
+                                    "langs": {}}
+    if eval_docs:
+        eval_root = out_dir / "eval"
+        by_lang_eval: dict[str, list[dict]] = defaultdict(list)
+        for d in eval_docs:
+            by_lang_eval[str(d.get("lang") or "und")].append(d)
+        eval_manifest_entries = []
+        for lang in sorted(by_lang_eval):
+            lang_dir = eval_root / lang / "shards"
+
+            def seqs_for(lang=lang):
+                for d in by_lang_eval[lang]:
+                    yield encode_doc(sp, d["_text"])
+
+            m = pack_sequences(seqs_for(), lang_dir, vocab_size_for(sp),
+                               shard_tokens=min(args.shard_tokens, 1 << 18),
+                               prefix=f"eval-{lang}")
+            eval_manifest_entries.append({
+                "lang": lang,
+                "manifest": f"{lang}/pack_manifest.json",
+                "shards_dir": f"{lang}/shards",
+                "tokens": m["total_tokens"],
+                "docs": len(by_lang_eval[lang]),
+            })
+            eval_summary["langs"][lang] = {
+                "docs": len(by_lang_eval[lang]), "tokens": m["total_tokens"]}
+        from troc.checkpoint import atomic_write_json
+        atomic_write_json(eval_root / "manifest.json", {
+            "dtype": manifest["dtype"],
+            "vocab_size": manifest["vocab_size"],
+            "created_at": time.time(),
+            "shards": eval_manifest_entries,
+            "total_tokens": sum(e["tokens"] for e in eval_manifest_entries),
+        })
+        log(f"[build] eval packed: {eval_summary['langs']}")
+    else:
+        log("[build] eval split empty — no eval/ emitted")
 
     # ---- license manifest (per document) ----------------------------------- #
     lic_path = out_dir / "license_manifest.jsonl"
@@ -181,6 +233,7 @@ def main() -> int:
                 "key": d["key"], "source_id": d["source_id"], "id": d["id"],
                 "lang": d.get("lang"), "url": d.get("url", ""),
                 "license": d.get("license", ""), "sha256": d.get("sha256", ""),
+                "split": "eval" if id(d) in eval_keys else "train",
             }, ensure_ascii=False, sort_keys=True) + "\n")
 
     # ---- summary ----------------------------------------------------------- #
@@ -192,6 +245,7 @@ def main() -> int:
         "near_dup_dropped": len(drop_idx),
         "languages": {k: len(v) for k, v in sorted(by_lang.items())},
         "fertility_gate_ok": gate_ok,
+        "eval_split": eval_summary,
         "tokenizer": {"path": "tokenizer.model", "vocab": vocab_size_for(sp)},
         "corpus": stats,
     }
