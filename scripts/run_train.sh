@@ -78,11 +78,41 @@ print(f"metadata id → {full}; title → {meta['title']}; dataset → {corpus};
       f"pool → {pool}")
 PY
 
+# ---- pre-push: wait for a stale QUEUED TPU session to release the slot --- #
+# Kaggle allows ONE batch TPU session per account ("Maximum batch TPU
+# session count of 1 reached"); an earlier queued push blocks new ones.
+PRE=$(kaggle kernels status "$FULL" 2>&1 || true)
+echo "[pre-push] ${FULL}: ${PRE}"
+if echo "$PRE" | grep -qi "queued"; then
+  echo "::notice::stale QUEUED session on ${FULL} — waiting up to 45min for the TPU slot (quota untouched while queued)"
+  for j in $(seq 1 45); do
+    sleep 60
+    PRE=$(kaggle kernels status "$FULL" 2>&1 || true)
+    echo "  [slot ${j}min] ${PRE}"
+    echo "$PRE" | grep -qi "queued" || break
+  done
+  if echo "$PRE" | grep -qi "queued"; then
+    echo "::error::TPU slot still held after 45min — Kaggle CLI has no session-kill; wait for Kaggle's TTL or delete the never-run kernel manually."
+    exit 1
+  fi
+  echo "::notice::slot clear — pushing"
+fi
+
 # ---- push (this also STARTS the run) ------------------------------------- #
 echo "Pushing ${FULL} (${ACCEL}, session ${SESSION_S}s)…"
 set +e
-PUSH_OUT=$(kaggle kernels push -p "$DIR" --accelerator "$ACCEL" -t "$SESSION_S" 2>&1)
-PUSH_CODE=$?
+PUSH_OUT=""
+PUSH_CODE=1
+for attempt in $(seq 1 31); do
+  PUSH_OUT=$(kaggle kernels push -p "$DIR" --accelerator "$ACCEL" -t "$SESSION_S" 2>&1)
+  PUSH_CODE=$?
+  if echo "$PUSH_OUT" | grep -q "Maximum batch TPU session count"; then
+    echo "::notice::TPU slot busy at push (attempt ${attempt}/31) — waiting 60s"
+    sleep 60
+    continue
+  fi
+  break
+done
 set -e
 echo "$PUSH_OUT"
 echo "::notice::push exit=${PUSH_CODE} → $(echo "$PUSH_OUT" | tr '\n' '|' | cut -c1-500)"
