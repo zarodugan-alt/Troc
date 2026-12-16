@@ -74,6 +74,17 @@ def is_reserved_id(token_id: int) -> bool:
     return 0 <= token_id < RESERVED
 
 
+def derive_expert_groups(n_experts: int) -> list[int]:
+    """Stable onion-ring assignment (§10.7): 0=general, 1=language, 2=domain.
+
+    Deterministic given n_experts — the same expert index always lands in the
+    same ring across checkpoints, which is what T2 expert-packs bind to.
+    """
+    if n_experts < 1:
+        raise ValueError("n_experts must be >= 1")
+    return [i * 3 // n_experts for i in range(n_experts)]
+
+
 def reserved_layout() -> dict[str, Any]:
     """Golden layout — asserted by tests so it can never drift."""
     return {
@@ -137,6 +148,17 @@ class ModelConfig:
 
     # multi-token prediction heads (training signal + native draft model) ----
     mtp_heads: int = 0                  # enabled from Phase 6
+    mtp_loss_w: float = 0.3             # weight of the MTP auxiliary loss
+
+    # TROC-1 backbone extras (ARCH §3) --------------------------------------
+    mla_latent_dim: int = 0             # >0: global layers use MLA-lite latent KV
+    chunk_size: int = 0                 # >0: chunk-summary sparse attention (MLA layers)
+    indexer_every: int = 4              # global layers sharing one chunk indexer (IndexShare)
+    rope_scale: float = 1.0             # YaRN extension factor (rope_scaling="yarn")
+    router_bias_lr: float = 1e-3        # aux-free EMA router-bias update rate (DeepSeek-V3 style)
+    router_bias_ema: float = 0.9        # EMA decay of expert selection frequency
+    # onion-ring expert groups: 0=general, 1=language, 2=domain (§10.7, stable IDs)
+    expert_groups: list[int] = field(default_factory=list)
 
     # provenance (filled at checkpoint time) ---------------------------------
     git_sha: str = ""
@@ -179,6 +201,36 @@ class ModelConfig:
             errs.append("lang range exceeds RESERVED")
         if len(CORE_SPECIALS) != 13:
             errs.append("core specials count changed — arch breaking change")
+        # TROC-1 backbone extras (ARCH §3)
+        if self.mla_latent_dim < 0:
+            errs.append("mla_latent_dim must be >= 0")
+        if self.chunk_size < 0:
+            errs.append("chunk_size must be >= 0")
+        if self.chunk_size and self.mla_latent_dim == 0:
+            errs.append("chunk_size>0 requires mla_latent_dim>0 (summaries ride MLA layers)")
+        if self.chunk_size and self.window and self.chunk_size > self.window:
+            errs.append("chunk_size must be <= window (own chunk must be window-visible)")
+        if self.indexer_every < 1:
+            errs.append("indexer_every must be >= 1")
+        if self.rope_scaling not in ("none", "yarn"):
+            errs.append("rope_scaling must be none|yarn")
+        if self.rope_scale < 1.0:
+            errs.append("rope_scale must be >= 1.0")
+        if self.mtp_loss_w < 0.0:
+            errs.append("mtp_loss_w must be >= 0")
+        if not (0 <= self.mtp_heads <= 4):
+            errs.append("mtp_heads must be in [0, 4]")
+        if self.router_bias_lr < 0.0:
+            errs.append("router_bias_lr must be >= 0")
+        if not (0.0 < self.router_bias_ema < 1.0):
+            errs.append("router_bias_ema must be in (0, 1)")
+        if self.expert_groups:
+            if len(self.expert_groups) != self.n_experts:
+                errs.append(
+                    f"expert_groups length {len(self.expert_groups)} != n_experts {self.n_experts}"
+                )
+            if any(g not in (0, 1, 2) for g in self.expert_groups):
+                errs.append("expert_groups must be onion-ring ids 0/1/2 (§10.7)")
         if errs:
             raise ValueError("invalid ModelConfig:\n  - " + "\n  - ".join(errs))
 

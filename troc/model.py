@@ -37,12 +37,28 @@ class RMSNorm(nn.Module):
         return (x.float() * torch.rsqrt(var + self.eps)).type_as(x) * self.weight
 
 
-def build_rope(head_dim: int, fraction: float, theta: float, seq: int, device, dtype):
-    """Precompute cos/sin for the first `fraction * head_dim` dims."""
+def build_rope(head_dim: int, fraction: float, theta: float, seq: int, device, dtype,
+               scaling: str = "none", scale: float = 1.0):
+    """Precompute cos/sin for the first `fraction * head_dim` dims.
+
+    `scaling="yarn"` with `scale > 1` applies NTK-by-parts interpolation
+    (YaRN): low frequencies (long wavelengths) are divided by `scale` so the
+    position range extends by `scale`, mid frequencies blend smoothly, high
+    frequencies are untouched — continuous at both band edges. `scale=1`
+    is exactly the `none` path (asserted by tests).
+    """
     rot_dim = int(head_dim * fraction)
     if rot_dim % 2:
         rot_dim -= 1
     inv = 1.0 / (theta ** (torch.arange(0, rot_dim, 2, device=device).float() / rot_dim))
+    if scaling == "yarn" and scale > 1.0:
+        # u = dim / wavelength; bands: u <= 1/beta_fast (long λ, scale it),
+        # u >= 1/beta_slow = 1 (short λ, keep), smooth blend in between.
+        beta_fast, beta_slow = 32.0, 1.0
+        u = inv * rot_dim / (2.0 * math.pi)
+        lo, hi = 1.0 / beta_fast, 1.0 / beta_slow
+        smooth = ((u - lo) / (hi - lo)).clamp(0.0, 1.0)
+        inv = smooth * inv + (1.0 - smooth) * inv / scale
     t = torch.arange(seq, device=device).float()
     freqs = torch.outer(t, inv)                      # (seq, rot_dim/2)
     return torch.cos(freqs), torch.sin(freqs), rot_dim
@@ -79,6 +95,10 @@ class Attention(nn.Module):
         self.q_norm = RMSNorm(D) if cfg.qk_norm else nn.Identity()
         self.k_norm = RMSNorm(D) if cfg.qk_norm else nn.Identity()
         self.drop = nn.Dropout(cfg.dropout)
+        # YaRN attention-temperature correction (§3): neutral at scale=1
+        self._mscale = 1.0
+        if cfg.rope_scaling == "yarn" and cfg.rope_scale > 1.0:
+            self._mscale = math.sqrt(1.0 + 0.1 * math.log(cfg.rope_scale))
         # zero-init output projection: residual stream starts as identity-ish
         nn.init.zeros_(self.o.weight)
 
@@ -100,6 +120,8 @@ class Attention(nn.Module):
             v = v.repeat_interleave(rep, dim=1)
 
         scores = torch.matmul(q, k.transpose(-2, -1)) / math.sqrt(self.D)
+        if self._mscale != 1.0:
+            scores = scores * self._mscale
 
         # causal + optional sliding window mask
         idx = torch.arange(T, device=x.device)
