@@ -119,11 +119,36 @@ def write_state(st: dict) -> None:
 # --------------------------------------------------------------------------- #
 # data: packed uint16 shards → deterministic batches
 # --------------------------------------------------------------------------- #
+def _unpack_zips(d: Path) -> None:
+    """Kaggle delivers dataset subdirectories as zip archives — unpack once."""
+    import zipfile
+
+    for z in d.glob("*.zip"):
+        target = d / z.stem
+        if not target.exists():
+            print(f"[data] unpacking {z.name} → {target.name}/")
+            zipfile.ZipFile(z).extractall(target)
+
+
 def find_data_dir() -> Path:
     env = os.environ.get("TROC_DATA")
     if env:
         return Path(env)
-    for cand in (Path("/kaggle/input/troc-corpus-v1"), Path("data/corpus")):
+    if Path("/kaggle/input").exists():
+        roots = sorted({p.parent for p in Path("/kaggle/input").rglob("pack_manifest.json")})
+        if roots:
+            d = roots[0]
+            _unpack_zips(d)
+            print(f"[data] found corpus at {d}")
+            return d
+        listing = []
+        for p in sorted(Path("/kaggle/input").iterdir()):
+            listing.append(str(p) + ("/" if p.is_dir() else ""))
+        raise FileNotFoundError(
+            "pack_manifest.json not under /kaggle/input — contents: "
+            + ", ".join(listing)
+        )
+    for cand in (Path("data/corpus"),):
         if (cand / "pack_manifest.json").is_file():
             return cand
     raise FileNotFoundError(
@@ -155,6 +180,14 @@ class ShardPool:
             path = self.dir / "shards" / name
             if not path.is_file():
                 path = self.dir / name
+            if not path.is_file():
+                hits = list(self.dir.rglob(name))
+                if not hits:
+                    raise FileNotFoundError(
+                        f"shard {name} not found under {self.dir} "
+                        f"(contents: {[str(x) for x in self.dir.iterdir()]})"
+                    )
+                path = hits[0]
             self._maps[name] = np.memmap(
                 path, dtype=np.dtype(self.dtype), mode="r"
             )
