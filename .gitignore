@@ -36,3 +36,6 @@ kaggle.json
 *.pem
 kernels/spike/*_full.py
 kernels/train/*_full.py
+
+# local corpora / checkpoints (built by scripts + CI, never committed)
+data/
