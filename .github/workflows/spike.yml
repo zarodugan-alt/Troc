@@ -87,6 +87,10 @@ jobs:
               with open(os.environ["GITHUB_ENV"], "a") as f:
                   f.write(f"KAGGLE_USERNAME={user}\n")
                   f.write(f"KAGGLE_KEY={key}\n")
+          print(f"::notice::credential files written: {', '.join(written)}")
+          print(f"::notice::username looks like a handle: {bool(user) and not user.upper().startswith('KGAT')}; key KGAT-prefixed: {key.upper().startswith('KGAT')}; username KGAT-prefixed: {user.upper().startswith('KGAT')}")
+          if user.upper().startswith("KGAT"):
+              print("::error::KAGGLE_USERNAME starts with KGAT — the two secrets are SWAPPED (username must be your Kaggle handle, key/token goes in KAGGLE_KEY)")
           print(f"credential files written: {', '.join(written)} (values hidden)")
           PY
 
@@ -99,7 +103,7 @@ jobs:
           [ -n "${KAGGLE_USERNAME:-}" ] && U=yes || U=no
           [ -n "${KAGGLE_KEY:-}" ] && K=yes || K=no
           echo "::notice::preflight env: KAGGLE_USERNAME=${U} KAGGLE_KEY=${K}"
-          ls -la ~/.kaggle/ 2>/dev/null | sed 's/^/config-dir: /' || echo "config-dir: MISSING"
+          echo "::notice::config dir contents: $(ls ~/.kaggle/ 2>/dev/null | tr '\n' ' ' || echo MISSING)"
           CODE=1; OUT=""
           for attempt in 1 2 3; do
             OUT=$(kaggle kernels list --mine --page-size 3 2>&1)
@@ -109,8 +113,20 @@ jobs:
             [ "$attempt" -lt 3 ] && sleep 10
           done
           if [ "$CODE" -ne 0 ]; then
+            echo "::notice::kaggle said: $(echo "$OUT" | tr '\n' '|' | cut -c1-800)"
+            # Isolate which credential path is rejected
+            if [ -f ~/.kaggle/access_token ]; then
+              OUTA=$(env -u KAGGLE_USERNAME -u KAGGLE_KEY kaggle kernels list --mine --page-size 1 2>&1); CA=$?
+              echo "::notice::token-only probe exit=${CA} first-line: $(echo "$OUTA" | head -1 | cut -c1-200)"
+            else
+              echo "::notice::token-only probe: no access_token file (key not KGAT-prefixed?)"
+            fi
+            mv ~/.kaggle/access_token /tmp/at.bak 2>/dev/null
+            OUTB=$(kaggle kernels list --mine --page-size 1 2>&1); CB=$?
+            mv /tmp/at.bak ~/.kaggle/access_token 2>/dev/null
+            echo "::notice::legacy-only probe exit=${CB} first-line: $(echo "$OUTB" | head -1 | cut -c1-200)"
             if echo "$OUT" | grep -qi "Authentication required"; then
-              echo "::error::Kaggle API returned 401 — the credential VALUES were rejected. Fix: regenerate the token at kaggle.com/settings/api (starts with KGAT), put it in KAGGLE_KEY (or KAGGLE_API_TOKEN secret), and set KAGGLE_USERNAME to the exact username on your Kaggle Account page (not the display name)."
+              echo "::error::Kaggle API 401 — credential VALUES rejected. Regenerate token at kaggle.com/settings/api (KGAT…) into KAGGLE_KEY; KAGGLE_USERNAME = exact handle from Account page (kaggle.com/<handle>, not display name); account must be phone-verified."
             else
               FIRST=$(echo "$OUT" | head -3 | tr '\n' '|' | cut -c1-400)
               echo "::error::kaggle failed → ${FIRST}"
