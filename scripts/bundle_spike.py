@@ -40,7 +40,13 @@ def main() -> None:
     entry_path, out_path = Path(sys.argv[1]), Path(sys.argv[2])
     root = Path(__file__).resolve().parent.parent
 
-    parts = [FUTURE, ""]
+    # allocator env must exist before the first CUDA allocation; the entry
+    # script runs after the torch-importing chunks, so set it in the prelude
+    parts = [FUTURE,
+             'import os as _os',
+             '_os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", '
+             '"expandable_segments:True")',
+             ""]
     for rel in CHUNKS:
         parts.append(strip((root / rel).read_text(encoding="utf-8")))
         parts.append("")

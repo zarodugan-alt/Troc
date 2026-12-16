@@ -225,6 +225,11 @@ class TROCTiny(nn.Module):
         self.final_norm = RMSNorm(cfg.d_model, cfg.norm_eps)
         self.lm_head = nn.Linear(cfg.d_model, cfg.vocab_size, bias=False)  # untied
         self.drop = nn.Dropout(cfg.dropout)
+        # gradient checkpointing (Phase 2): recompute blocks in backward to
+        # fit TROC-S on a single 16GB T4. NOTE: safe for dense configs; MoE
+        # training needs the router z-loss exposed outside the checkpointed
+        # region (handled when MoE training goes live).
+        self.grad_checkpoint = False
         self.apply(self._init)
 
     @staticmethod
@@ -248,7 +253,13 @@ class TROCTiny(nn.Module):
             T, input_ids.device, x.dtype,
         )
         for blk in self.blocks:
-            x = blk(x, cos, sin, rot_dim, cond)
+            if self.grad_checkpoint and self.training:
+                from torch.utils.checkpoint import checkpoint
+
+                x = checkpoint(blk, x, cos, sin, rot_dim, cond,
+                               use_reentrant=False)
+            else:
+                x = blk(x, cos, sin, rot_dim, cond)
         x = self.final_norm(x)
         logits = self.lm_head(x)                # (B, T, V)
 

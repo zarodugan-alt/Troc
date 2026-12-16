@@ -51,6 +51,9 @@ REFUSAL_PATTERNS = [
     "exceeded your current quota",
 ]
 
+# reduce CUDA fragmentation (read by PyTorch at first CUDA allocation)
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+
 # training knobs (env-overridable)
 SEQ = int(os.environ.get("TROC_SEQ", "2048"))
 BATCH = int(os.environ.get("TROC_BATCH", "2"))
@@ -273,6 +276,7 @@ def main() -> int:
     from troc.model import TROCTiny
 
     model = TROCTiny(cfg)
+    model.grad_checkpoint = os.environ.get("TROC_CKPT", "1") != "0"
     if torch.cuda.is_available():
         model = model.cuda()
     opt = torch.optim.AdamW(model.parameters(), lr=BASE_LR,
