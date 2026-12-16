@@ -109,5 +109,8 @@ fi
   echo ''
   echo '```'
 } >> "$GITHUB_STEP_SUMMARY"
+# GitHub artifact/log hosts are unreachable from the agent sandbox — surface
+# the metrics as an annotation too so they are readable via the API.
+echo "::notice::metrics ${FULL} → $(tr -d '\n' < "$OUTDIR/$EXPECTED" | cut -c1-3000)"
 echo "Metrics:"
 cat "$OUTDIR/$EXPECTED"
