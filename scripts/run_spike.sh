@@ -51,15 +51,19 @@ if echo "$PUSH_OUT" | grep -qi "quota"; then
 fi
 
 # ---- poll status ----------------------------------------------------------- #
+# `kaggle kernels status` prints a SENTENCE:
+#   '<slug> has status "KernelWorkerStatus.COMPLETE"'  (or .ERROR / .QUEUED …)
+# so match case-insensitively on substrings, never on the raw whole string.
 echo "Polling status of ${FULL}…"
 STATUS=""
 for i in $(seq 1 60); do            # up to 30 min (spikes are minutes-long)
   sleep 30
-  STATUS=$(kaggle kernels status "$FULL" 2>/dev/null | tr -d '[:space:]' || echo unknown)
-  echo "  [t+$((i*30))s] status=${STATUS}"
-  case "$STATUS" in
-    complete|completed|success) break ;;
-    error|failed|cancel*|dead)
+  STATUS=$(kaggle kernels status "$FULL" 2>/dev/null || echo unknown)
+  LOW=$(echo "$STATUS" | tr '[:upper:]' '[:lower:]')
+  echo "  [t+$((i*30))s] ${STATUS}"
+  case "$LOW" in
+    *complete*|*success*) break ;;
+    *error*|*fail*|*cancel*|*dead*)
       LOGS=$(kaggle kernels logs "$FULL" 2>&1 | tail -60 || true)
       {
         echo "### ❌ kernel failed: ${FULL}"
@@ -67,15 +71,18 @@ for i in $(seq 1 60); do            # up to 30 min (spikes are minutes-long)
         echo "$LOGS"
         echo '```'
       } >> "$GITHUB_STEP_SUMMARY"
-      echo "::error::kernel ${FULL} status=${STATUS} — tail in job summary"
-      echo "$LOGS" | tail -15 | sed 's/^/::error::kernel-log: /'
+      echo "::error::kernel ${FULL} failed — log tail:"
+      echo "$LOGS" | tail -20 | sed 's/^/::error::kernel-log: /'
       exit 1 ;;
   esac
 done
-if [ "$STATUS" != "complete" ] && [ "$STATUS" != "completed" ] && [ "$STATUS" != "success" ]; then
-  echo "::error::${FULL} still '${STATUS}' after 30 min — check Kaggle session page"
-  exit 1
-fi
+LOW=$(echo "$STATUS" | tr '[:upper:]' '[:lower:]')
+case "$LOW" in
+  *complete*|*success*) ;;
+  *)
+    echo "::error::${FULL} still '${STATUS}' after 30 min — check Kaggle session page"
+    exit 1 ;;
+esac
 
 # ---- fetch outputs --------------------------------------------------------- #
 mkdir -p "$OUTDIR"
