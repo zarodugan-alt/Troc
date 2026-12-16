@@ -13,6 +13,8 @@ on:
     branches: [main, "arena/**"]
     paths:
       - .github/workflows/spike.yml
+      - scripts/run_spike.sh
+      - kernels/spike/**
 
 concurrency:
   group: kaggle-spike
