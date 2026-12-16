@@ -28,6 +28,14 @@ SLUG="troc-s-001"
 FULL="${OWNER}/${SLUG}"
 CORPUS_REF="${OWNER}/troc-corpus-v1"
 
+# Heartbeat BEFORE any network call: this repo has a history of silent kaggle
+# CLI hangs ("3h of silent unknown"), so the first annotation must land first.
+echo "::notice::run_train v2 start — session ${SESSION_S}s, kernel ${FULL}"
+
+# Every kaggle call gets a wall-clock timeout: status/list 60s, push 300s,
+# logs 180s. `timeout` exits 124 — callers treat that as failure, never hang.
+kt() { local t="$1"; shift; timeout "$t" "$@"; }
+
 # ---- generate kernel-metadata.json: correct owner + attached corpus ------- #
 python3 - "$DIR" "$META_SRC" "$FULL" "$CORPUS_REF" <<'PY'
 import json, sys, pathlib
@@ -43,7 +51,7 @@ PY
 fetch_logs() {
   local out=""
   for attempt in 1 2 3 4 5; do
-    out=$(kaggle kernels logs "$FULL" 2>&1 | tail -400 || true)
+    out=$(kt 180 kaggle kernels logs "$FULL" 2>&1 | tail -400 || true)
     [ -n "$out" ] && { echo "$out"; return 0; }
     echo "  logs empty (attempt ${attempt}) — retrying in 12s…" >&2
     sleep 12
@@ -63,24 +71,34 @@ emit_progress() {  # $1 = log text, $2 = notice|error, $3 = prefix
 
 # ---- decide: push a new session, or watch the live one -------------------- #
 set +e
-PRE_STATUS=$(kaggle kernels status "$FULL" 2>&1)
+PRE_STATUS=$(kt 60 kaggle kernels status "$FULL" 2>&1)
 PRE_CODE=$?
+if [ "$PRE_CODE" -eq 124 ]; then            # timed out → one retry, never hang
+  echo "  pre-push status timed out — retrying once"
+  PRE_STATUS=$(kt 60 kaggle kernels status "$FULL" 2>&1)
+  PRE_CODE=$?
+fi
 set -e
 PRE_LOW=$(echo "$PRE_STATUS" | tr '[:upper:]' '[:lower:]')
-echo "pre-push status: ${PRE_STATUS}"
+echo "pre-push status (exit ${PRE_CODE}): ${PRE_STATUS}"
+echo "::notice::pre-push status exit=${PRE_CODE} → $(echo "$PRE_STATUS" | tr '\n' '|' | cut -c1-300)"
+if [ "$PRE_CODE" -eq 124 ]; then
+  echo "::error::kaggle kernels status hung twice (60s timeouts) — refusing to push blind (could kill a live training session). Re-run this workflow."
+  exit 1
+fi
 
 if [ "$PRE_CODE" -eq 0 ] && echo "$PRE_LOW" | grep -qE "running|queued"; then
   echo "::notice::kernel already alive (${PRE_STATUS}) — watching WITHOUT push so the live session isn't killed"
 else
   echo "Pushing ${FULL} (T4, session ${SESSION_S}s)…"
   set +e
-  PUSH_OUT=$(kaggle kernels push -p "$DIR" --accelerator NvidiaTeslaT4 -t "$SESSION_S" 2>&1)
+  PUSH_OUT=$(kt 300 kaggle kernels push -p "$DIR" --accelerator NvidiaTeslaT4 -t "$SESSION_S" 2>&1)
   PUSH_CODE=$?
   set -e
   echo "$PUSH_OUT"
   echo "::notice::push exit=${PUSH_CODE} → $(echo "$PUSH_OUT" | tr '\n' '|' | cut -c1-500)"
   if [ "$PUSH_CODE" -ne 0 ]; then
-    echo "::error::kaggle kernels push failed for ${FULL}: $(echo "$PUSH_OUT" | head -5 | tr '\n' '|' | cut -c1-1500)"
+    echo "::error::kaggle kernels push failed for ${FULL} (exit ${PUSH_CODE}): $(echo "$PUSH_OUT" | head -5 | tr '\n' '|' | cut -c1-1500)"
     exit "$PUSH_CODE"
   fi
   if echo "$PUSH_OUT" | grep -qi "quota"; then
@@ -97,7 +115,7 @@ POLL_MAX=$(( (SESSION_S + 59) / 60 ))
 STATUS=""
 for i in $(seq 1 "$POLL_MAX"); do
   sleep 60
-  STATUS=$(kaggle kernels status "$FULL" 2>&1 || echo "STATUS_CMD_FAILED")
+  STATUS=$(kt 60 kaggle kernels status "$FULL" 2>&1 || echo "STATUS_CMD_FAILED")
   LOW=$(echo "$STATUS" | tr '[:upper:]' '[:lower:]')
   echo "  [t+${i}min] ${STATUS}"
   case "$LOW" in
