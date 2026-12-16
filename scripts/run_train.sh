@@ -64,7 +64,17 @@ for i in $(seq 1 "$POLL_MAX"); do
     *complete*|*success*) break ;;
     *status_cmd_failed*|*not*found*|*error*|*fail*|*cancel*|*dead*)
       sleep 8   # let the final traceback flush into the log stream
-      LOGS=$(kaggle kernels logs "$FULL" 2>&1 | tail -300 || true)
+      LOGS=""
+      for attempt in 1 2 3 4; do
+        LOGS=$(kaggle kernels logs "$FULL" 2>&1 | tail -300 || true)
+        [ -n "$LOGS" ] && break
+        echo "  logs empty (attempt ${attempt}) — retrying in 10s…"
+        sleep 10
+      done
+      if [ -z "$LOGS" ]; then
+        echo "::warning::logs unavailable (likely a session-limit kill). Checkpoints persist in /kaggle/working — rerun this workflow to RESUME training."
+        exit 1
+      fi
       {
         echo "### ❌ training kernel failed: ${FULL}"
         echo '```'
