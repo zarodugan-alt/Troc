@@ -94,6 +94,27 @@ jobs:
           print(f"credential files written: {', '.join(written)} (values hidden)")
           PY
 
+      - name: Verify credentials and drop broken access_token
+        run: |
+          set +e
+          # If auth works as-is, nothing to do.
+          if kaggle kernels list --mine --page-size 1 >/dev/null 2>&1; then
+            echo "::notice::auth verified as-is (token + legacy both acceptable)"
+            exit 0
+          fi
+          # If a bad access_token is the blocker, remove it — legacy kaggle.json works.
+          if [ -f ~/.kaggle/access_token ]; then
+            mv ~/.kaggle/access_token /tmp/at.bak
+            if kaggle kernels list --mine --page-size 1 >/dev/null 2>&1; then
+              rm -f /tmp/at.bak
+              echo "::notice::auth verified after REMOVING ~/.kaggle/access_token — the KAGGLE_API_TOKEN secret (or token file) is invalid; delete that secret or regenerate the token at kaggle.com/settings/api"
+              exit 0
+            fi
+            mv /tmp/at.bak ~/.kaggle/access_token   # keep it so preflight probes can isolate
+          fi
+          echo "::notice::auth NOT verified in prepare step — deferring to preflight diagnostics"
+          exit 0
+
       - name: Auth preflight (read-only, retried)
         run: |
           # GitHub invokes run: blocks with `bash -e` already ON — disable it
