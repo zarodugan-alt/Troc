@@ -55,6 +55,8 @@ Optimizer spike — dense (d256, 6L, d_ff512), 40 steps each:
 - [~] Fetch jobs (Actions, network-enabled) — `data-fetch.yml` built;
     first corpus run in flight
 - [~] Corpus v1 → versioned Kaggle Dataset `troc-corpus-v1`
+    — **run 49703121513: 223,109,960 tokens / 2,484 docs, fertility gate
+    PASSED, dataset published** (grow toward ≥500M with larger fetches)
     (clean→dedup→SentencePoint→fertility→packed uint16 shards + license
     manifest; publish step in data-fetch.yml)
 

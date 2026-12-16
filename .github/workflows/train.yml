@@ -109,4 +109,9 @@ jobs:
         env:
           KAGGLE_USERNAME: ${{ secrets.KAGGLE_USERNAME }}
           KAGGLE_KEY: ${{ secrets.KAGGLE_KEY }}
+          # trainer knobs (workflow_dispatch can override via repository vars)
+          TROC_MAX_STEPS: ${{ vars.TROC_MAX_STEPS || '2000' }}
+          TROC_SEQ: ${{ vars.TROC_SEQ || '2048' }}
+          TROC_BATCH: ${{ vars.TROC_BATCH || '2' }}
+          TROC_CKPT_EVERY: ${{ vars.TROC_CKPT_EVERY || '100' }}
         run: bash scripts/run_train.sh "${{ github.event.inputs.session_seconds || '10800' }}"
