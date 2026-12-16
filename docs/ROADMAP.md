@@ -74,7 +74,14 @@ Optimizer spike — dense (d256, 6L, d_ff512), 40 steps each:
     one compact annotation, poll-timeout exits 0 with resume hint
 - [~] Eval suite harness built: `evals/ppl.py` (per-language held-out ppl),
     `evals/needle.py` (perplexity needle, recall-rate gate >90%) + tests —
-    first run pending checkpoint + eval shards from corpus v1.1
+    in-trainer EVAL_PPL_JSON wired (layout-tolerant eval/ manifest lookup);
+    first numbers next session
+- [~] **First full training run COMPLETE** (run 49854655313, v7, fixed
+    labels): **2000/2000 steps · 8,192,000 tokens · 617.3 tok/s ·
+    wall 13,271s (3.69h) · final loss 5.370** (tail oscillates 4.9–6.1;
+    WSD decay active 1800→2000) · 2×T4 bf16 · batch 2 × seq 2048
+    — auto-continuation added: `TROC_STEPS_PER_SESSION=6500` (≈12h/session
+    at current speed) extends the plan on every resume
 - [ ] Train end-to-end with resume kill-test green; eval suite live;
     teacher loop running per cycle
 

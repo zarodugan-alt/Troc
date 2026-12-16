@@ -111,6 +111,7 @@ jobs:
           KAGGLE_KEY: ${{ secrets.KAGGLE_KEY }}
           # trainer knobs (workflow_dispatch can override via repository vars)
           TROC_MAX_STEPS: ${{ vars.TROC_MAX_STEPS || '2000' }}
+          TROC_STEPS_PER_SESSION: ${{ vars.TROC_STEPS_PER_SESSION || '6500' }}
           TROC_SEQ: ${{ vars.TROC_SEQ || '2048' }}
           TROC_BATCH: ${{ vars.TROC_BATCH || '1' }}
           TROC_CKPT_EVERY: ${{ vars.TROC_CKPT_EVERY || '100' }}

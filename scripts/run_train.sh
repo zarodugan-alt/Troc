@@ -177,6 +177,10 @@ EVAL_LINE=$(echo "$LOGS" | grep "EVAL_PPL_JSON:" | tail -1 | cut -d: -f2- || tru
 if [ -n "$EVAL_LINE" ]; then
   echo "::notice::held-out ppl → ${EVAL_LINE}"
 fi
+EVAL_SKIP=$(echo "$LOGS" | grep "EVAL_SKIP:" | tail -1 | cut -d: -f2- || true)
+if [ -n "$EVAL_SKIP" ]; then
+  echo "::notice::held-out eval skipped → ${EVAL_SKIP}"
+fi
 HB=$(echo "$LOGS" | grep -E "step=[0-9]+ loss=" | tail -3 || true)
 { echo "### ✅ ${FULL}"; echo '```'; echo "$HB"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
 echo "Training run complete."

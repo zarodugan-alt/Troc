@@ -164,3 +164,15 @@ def test_eval_heldout_ppl(tmp_path):
     assert np.isfinite(res["en"]["ppl"]) and res["en"]["ppl"] > 1.0
     # missing eval dir → empty dict, no crash
     assert mod.eval_heldout(model, tmp_path / "absent", seq=64) == {}
+
+
+def test_plan_total_steps_extension():
+    mod = _load_train_module()
+    # not yet at the old total → keep the old total (first run)
+    assert mod.plan_total_steps(0, 2000, 6500) == 2000
+    assert mod.plan_total_steps(1999, 2000, 6500) == 2000
+    # resume AT the old total → extend by a session chunk
+    assert mod.plan_total_steps(2000, 2000, 6500) == 8500
+    assert mod.plan_total_steps(8500, 8500, 6500) == 15000
+    # extension disabled (0) → never extends
+    assert mod.plan_total_steps(2000, 2000, 0) == 2000

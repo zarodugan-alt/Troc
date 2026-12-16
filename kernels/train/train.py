@@ -61,6 +61,7 @@ MAX_STEPS = int(os.environ.get("TROC_MAX_STEPS", "2000"))
 WARMUP = int(os.environ.get("TROC_WARMUP", "200"))
 BASE_LR = float(os.environ.get("TROC_LR", "3e-4"))
 CKPT_EVERY = int(os.environ.get("TROC_CKPT_EVERY", "100"))
+STEPS_PER_SESSION = int(os.environ.get("TROC_STEPS_PER_SESSION", "6500"))
 LOG_EVERY = int(os.environ.get("TROC_LOG_EVERY", "10"))
 SEED = int(os.environ.get("TROC_SEED", "13"))
 
@@ -241,8 +242,19 @@ def eval_heldout(model, data_dir: Path, seq: int, max_tokens: int = 200_000) -> 
 
     man_path = data_dir / "eval" / "manifest.json"
     if not man_path.is_file():
-        print("[eval] no eval/manifest.json — held-out ppl skipped")
-        return {}
+        # Kaggle zips subdirs; depending on layout the manifest can land at
+        # eval/manifest.json OR eval/eval/manifest.json — search for it.
+        cands = [p for p in data_dir.rglob("manifest.json")
+                 if p.name == "manifest.json"]
+        if not cands:
+            contents = ([p.name for p in sorted(data_dir.iterdir())][:12]
+                        if data_dir.is_dir() else "<missing dir>")
+            print(f"EVAL_SKIP: no eval/manifest.json under {data_dir} "
+                  f"(contents: {contents})", flush=True)
+            return {}
+        man_path = cands[0]
+    base = man_path.parent
+    print(f"[eval] manifest at {man_path}", flush=True)
     man = json.loads(man_path.read_text())
     device = next(model.parameters()).device
     was_training = model.training
@@ -251,7 +263,7 @@ def eval_heldout(model, data_dir: Path, seq: int, max_tokens: int = 200_000) -> 
     with torch.no_grad():
         for e in man["shards"]:
             total_nll, total_tok = 0.0, 0
-            paths = sorted((data_dir / "eval" / e["shards_dir"]).glob("*.bin"))
+            paths = sorted((base / e["shards_dir"]).glob("*.bin"))
             for p in paths:
                 if total_tok >= max_tokens:
                     break
@@ -311,6 +323,15 @@ def wsd_lr(step: int, warmup: int, total: int, base_lr: float,
 # --------------------------------------------------------------------------- #
 # main
 # --------------------------------------------------------------------------- #
+def plan_total_steps(step0: int, max_steps: int, per_session: int) -> int:
+    """Auto-continue: once a resume starts AT/BEYOND the old total, extend the
+    plan by another session-sized chunk. Keeps WSD decay always ahead of the
+    current step (no mid-decade re-entry, no LR jump on continuation runs)."""
+    if per_session > 0 and step0 >= max_steps:
+        return step0 + per_session
+    return max_steps
+
+
 def build_config(pool_vocab: int):
     from troc.model import tiny_config, troc_s_config
 
@@ -324,6 +345,7 @@ def build_config(pool_vocab: int):
 
 
 def main() -> int:
+    global MAX_STEPS
     import torch
 
     from troc.checkpoint import (
@@ -370,6 +392,11 @@ def main() -> int:
               f"backend {meta.backend}")
     else:
         print("[resume] no checkpoint — starting fresh")
+
+    MAX_STEPS = plan_total_steps(step0, MAX_STEPS, STEPS_PER_SESSION)
+    if step0:
+        print(f"[plan] resume step={step0} → training on to {MAX_STEPS} "
+              f"(+{STEPS_PER_SESSION}/session)", flush=True)
 
     # held-out ppl of whatever weights we have RIGHT NOW (random-init on a
     # fresh run = baseline; resumed = state after the last session)
