@@ -37,10 +37,13 @@ PUSH_OUT=$(kaggle kernels push -p "$DIR" --accelerator NvidiaTeslaT4 -t "$SESSIO
 PUSH_CODE=$?
 set -e
 echo "$PUSH_OUT"
+echo "::notice::push exit=${PUSH_CODE} → $(echo "$PUSH_OUT" | tr '\n' '|' | cut -c1-500)"
 if [ "$PUSH_CODE" -ne 0 ]; then
-  echo "::error::kaggle kernels push failed for ${FULL}: $(echo "$PUSH_OUT" | head -3 | tr '\n' '|')"
+  echo "::error::kaggle kernels push failed for ${FULL}: $(echo "$PUSH_OUT" | head -5 | tr '\n' '|')"
   exit "$PUSH_CODE"
 fi
+LIST_OUT=$(kaggle kernels list --mine --page-size 5 2>&1 || true)
+echo "::notice::my kernels after push → $(echo "$LIST_OUT" | tr '\n' '|' | cut -c1-400)"
 if echo "$PUSH_OUT" | grep -qi "quota"; then
   echo "::error::Quota exhausted → WAITING_RESET (weekly reset ~Sat 00:00 UTC)"
   exit 3
@@ -53,12 +56,13 @@ POLL_MAX=$(( (SESSION_S + 59) / 60 ))   # one poll per minute
 STATUS=""
 for i in $(seq 1 "$POLL_MAX"); do
   sleep 60
-  STATUS=$(kaggle kernels status "$FULL" 2>/dev/null || echo unknown)
+  # keep stderr: a 404/not-found must be visible, not silently "unknown"
+  STATUS=$(kaggle kernels status "$FULL" 2>&1 || echo "STATUS_CMD_FAILED")
   LOW=$(echo "$STATUS" | tr '[:upper:]' '[:lower:]')
   echo "  [t+${i}min] ${STATUS}"
   case "$LOW" in
     *complete*|*success*) break ;;
-    *error*|*fail*|*cancel*|*dead*)
+    *status_cmd_failed*|*not*found*|*error*|*fail*|*cancel*|*dead*)
       LOGS=$(kaggle kernels logs "$FULL" 2>&1 | tail -80 || true)
       {
         echo "### ❌ training kernel failed: ${FULL}"
