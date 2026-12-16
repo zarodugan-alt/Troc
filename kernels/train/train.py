@@ -320,7 +320,10 @@ def main() -> int:
             x, y = x.cuda(), y.cuda()
 
         with torch.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
-            out = model(x, targets=y)
+            # Model contract (HF-style): targets are ALIGNED with inputs and
+            # the model applies the shift itself (logits[:-1] vs targets[1:]).
+            # Passing the pre-shifted y here would DOUBLE-shift the labels.
+            out = model(x, targets=x)
         loss = out["loss"]
         opt.zero_grad(set_to_none=True)
         loss.backward()
