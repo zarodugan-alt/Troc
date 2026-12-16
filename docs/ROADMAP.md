@@ -52,18 +52,29 @@ Optimizer spike — dense (d256, 6L, d_ff512), 40 steps each:
 ## Phase 1 — Data
 - [x] Data pipeline core + tests (source registry w/ blocklist, Gutenberg
     strip/normalize/quality, MinHash dedup, fertility gate, sha256 manifest)
-- [~] Fetch jobs (Actions, network-enabled) — `data-fetch.yml` built;
-    first corpus run in flight
+- [x] Fetch jobs (Actions, network-enabled) — `data-fetch.yml` (self-triggers
+    on data-pipeline changes)
 - [~] Corpus v1 → versioned Kaggle Dataset `troc-corpus-v1`
-    — **run 49703121513: 223,109,960 tokens / 2,484 docs, fertility gate
-    PASSED, dataset published** (grow toward ≥500M with larger fetches)
-    (clean→dedup→SentencePoint→fertility→packed uint16 shards + license
-    manifest; publish step in data-fetch.yml)
+    — **v1: 223,109,960 tokens / 2,484 docs, fertility gate PASSED**;
+    **v1.1 building**: + held-out `eval/` split (post-dedup, per-language,
+    hash-stable — `troc/data/split.py`), tokenizer/fertility now train-only
+    (grow toward ≥500M with larger fetches)
+    (clean→dedup→split→SentencePiece→fertility→packed uint16 shards +
+    license manifest with per-doc `split` field; publish step in data-fetch.yml)
 
 ## Phase 2 — Dense baseline (TROC-S)
 - [~] Trainer built (`kernels/train/train.py`): TROC-S 264.8M, AdamW+WSD,
     bf16 autocast, deterministic resume, heartbeat, metrics-as-annotation;
     local kill/resume verified. First Kaggle run gated on corpus v1.
+- [x] Trainer label-shift fix: model contract = aligned targets (HF-style
+    internal shift); pool.batch's pre-shifted y double-shifted labels
+    (was training p(x[i+2]|x[0..i])) — fixed in 5b4e544
+- [x] run_train v2: watches live sessions instead of pushing (no killed
+    sessions), wall-clock timeouts on every kaggle call, progress+errors as
+    one compact annotation, poll-timeout exits 0 with resume hint
+- [~] Eval suite harness built: `evals/ppl.py` (per-language held-out ppl),
+    `evals/needle.py` (perplexity needle, recall-rate gate >90%) + tests —
+    first run pending checkpoint + eval shards from corpus v1.1
 - [ ] Train end-to-end with resume kill-test green; eval suite live;
     teacher loop running per cycle
 
