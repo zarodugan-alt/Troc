@@ -136,3 +136,31 @@ def test_refusal_and_pool_flip():
     assert mod.flip_pool("RUNNING_GPU") == "RUNNING_TPU"
     assert mod.flip_pool("RUNNING_TPU") == "WAITING_RESET"
     assert mod.flip_pool("WAITING_RESET") == "WAITING_RESET"
+
+
+def test_eval_heldout_ppl(tmp_path):
+    torch = pytest.importorskip("torch", reason="torch not installed")
+    import json as _json
+
+    import numpy as np
+
+    from troc.model import TROCTiny, tiny_config
+
+    mod = _load_train_module()
+    # build eval/ structure: manifest + one language shard
+    sdir = tmp_path / "eval" / "en" / "shards"
+    sdir.mkdir(parents=True)
+    np.random.RandomState(0).randint(512, 1024, 400).astype(np.uint16).tofile(
+        sdir / "eval-en-00000.bin")
+    (tmp_path / "eval" / "manifest.json").write_text(_json.dumps({
+        "dtype": "uint16", "vocab_size": 1024,
+        "shards": [{"lang": "en", "manifest": "en/pack_manifest.json",
+                    "shards_dir": "en/shards", "tokens": 400, "docs": 1}],
+        "total_tokens": 400,
+    }))
+    model = TROCTiny(tiny_config(vocab_size=1024))
+    res = mod.eval_heldout(model, tmp_path, seq=64, max_tokens=100_000)
+    assert "en" in res and res["en"]["tokens"] > 0
+    assert np.isfinite(res["en"]["ppl"]) and res["en"]["ppl"] > 1.0
+    # missing eval dir → empty dict, no crash
+    assert mod.eval_heldout(model, tmp_path / "absent", seq=64) == {}

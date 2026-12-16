@@ -123,14 +123,22 @@ def write_state(st: dict) -> None:
 # data: packed uint16 shards → deterministic batches
 # --------------------------------------------------------------------------- #
 def _unpack_zips(d: Path) -> None:
-    """Kaggle delivers dataset subdirectories as zip archives — unpack once."""
+    """Kaggle delivers dataset subdirectories as zip archives — unpack once.
+
+    Recursive: eval/<lang> may itself arrive as nested zips.
+    """
     import zipfile
 
-    for z in d.glob("*.zip"):
-        target = d / z.stem
-        if not target.exists():
-            print(f"[data] unpacking {z.name} → {target.name}/")
+    changed = True
+    while changed:
+        changed = False
+        for z in d.rglob("*.zip"):
+            target = z.with_suffix("")
+            if target.exists():
+                continue
+            print(f"[data] unpacking {z.relative_to(d)} → {target.name}/")
             zipfile.ZipFile(z).extractall(target)
+            changed = True
 
 
 def find_data_dir() -> Path:
@@ -219,6 +227,71 @@ class ShardPool:
         return inputs, targets
 
 
+def eval_heldout(model, data_dir: Path, seq: int, max_tokens: int = 200_000) -> dict:
+    """Per-language held-out ppl from eval/manifest.json (corpus v1.1+).
+
+    Eval shards never appear in pack_manifest.json, so these tokens were
+    never trained on. Cheap forward-only pass — run at session start (state
+    of the resumed checkpoint) and at completion.
+    """
+    import math
+
+    import numpy as np
+    import torch
+
+    man_path = data_dir / "eval" / "manifest.json"
+    if not man_path.is_file():
+        print("[eval] no eval/manifest.json — held-out ppl skipped")
+        return {}
+    man = json.loads(man_path.read_text())
+    device = next(model.parameters()).device
+    was_training = model.training
+    model.eval()
+    out: dict = {}
+    with torch.no_grad():
+        for e in man["shards"]:
+            total_nll, total_tok = 0.0, 0
+            paths = sorted((data_dir / "eval" / e["shards_dir"]).glob("*.bin"))
+            for p in paths:
+                if total_tok >= max_tokens:
+                    break
+                arr = np.memmap(p, dtype=np.dtype(man["dtype"]), mode="r")
+                n = (len(arr) // seq) * seq
+                if n < seq:
+                    continue
+                blocks = arr[:n].reshape(-1, seq)
+                for i in range(0, len(blocks), 8):
+                    if total_tok >= max_tokens:
+                        break
+                    x = torch.from_numpy(
+                        np.asarray(blocks[i: i + 8], dtype="int64")
+                    ).to(device)
+                    loss = model(x, targets=x)["loss"]
+                    n_tok = x.shape[0] * (seq - 1)
+                    total_nll += float(loss) * n_tok
+                    total_tok += n_tok
+            if total_tok:
+                nll = total_nll / total_tok
+                out[e["lang"]] = {
+                    "tokens": total_tok,
+                    "nll": round(nll, 5),
+                    "ppl": round(math.exp(min(nll, 50.0)), 3),
+                }
+    if was_training:
+        model.train()
+    return out
+
+
+def _emit_eval(tag: str, step: int, held: dict) -> None:
+    if held:
+        brief = " ".join(f"{k}={v['ppl']}" for k, v in sorted(held.items()))
+        payload = json.dumps(
+            {"when": tag, "step": step, "langs": held, "brief": brief},
+            separators=(",", ":"),
+        )
+        print(f"EVAL_PPL_JSON:{payload}", flush=True)
+
+
 # --------------------------------------------------------------------------- #
 # WSD schedule (warmup → stable → linear decay; ARCH §6)
 # --------------------------------------------------------------------------- #
@@ -297,6 +370,11 @@ def main() -> int:
               f"backend {meta.backend}")
     else:
         print("[resume] no checkpoint — starting fresh")
+
+    # held-out ppl of whatever weights we have RIGHT NOW (random-init on a
+    # fresh run = baseline; resumed = state after the last session)
+    held_start = eval_heldout(model, data_dir, SEQ)
+    _emit_eval("start", step0, held_start)
 
     use_amp = backend.startswith("cuda")
     amp_dtype = torch.bfloat16
@@ -396,6 +474,11 @@ def main() -> int:
         "base_lr": BASE_LR,
         "warmup": WARMUP,
     }
+    # final held-out check — improvement vs session start is the story
+    held_end = eval_heldout(model, data_dir, SEQ)
+    _emit_eval("end", MAX_STEPS, held_end)
+    metrics["heldout_ppl"] = {"start": held_start, "end": held_end}
+
     from troc.checkpoint import atomic_write_json
 
     atomic_write_json(METRICS_FILE, metrics)

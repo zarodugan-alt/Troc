@@ -61,8 +61,10 @@ fetch_logs() {
 
 # ---- compact single-line annotation from log text ------------------------- #
 emit_progress() {  # $1 = log text, $2 = notice|error, $3 = prefix
-  local lines
+  local lines eval_line
+  eval_line=$(echo "$1" | grep "EVAL_PPL_JSON:" | tail -1)
   lines=$( { echo "$1" | grep -E "step=[0-9]+ loss=" | tail -6
+             [ -n "$eval_line" ] && { echo "--- held-out ppl ---"; echo "$eval_line"; }
              echo "--- errors ---"
              echo "$1" | grep -iE "error|exception|out of memory|killed|assert|refus" | tail -6
            } | tr '\n' '|' )
@@ -169,6 +171,10 @@ if [ -n "$METRIC_LINE" ]; then
   echo "::notice::train metrics → ${METRIC_LINE}"
 else
   echo "::warning::kernel succeeded but produced no TRAIN_METRICS_JSON line"
+fi
+EVAL_LINE=$(echo "$LOGS" | grep "EVAL_PPL_JSON:" | tail -1 | cut -d: -f2-)
+if [ -n "$EVAL_LINE" ]; then
+  echo "::notice::held-out ppl → ${EVAL_LINE}"
 fi
 HB=$(echo "$LOGS" | grep -E "step=[0-9]+ loss=" | tail -3)
 { echo "### ✅ ${FULL}"; echo '```'; echo "$HB"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
