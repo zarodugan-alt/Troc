@@ -16,39 +16,64 @@ Legend: [x] done · [~] in progress · [ ] not started
       auto-skip when torch absent)
 - [x] Kaggle train-kernel skeleton (heartbeat, refusal parsing, resume)
 - [x] Backend spike + optimizer spike kernels (run on Kaggle)
-- [ ] **User:** add `KAGGLE_USERNAME` + `KAGGLE_KEY` (docs/SECRETS.md)
-- [ ] **User:** run *Secrets Liveness* workflow → green
-- [ ] **User:** run *Kaggle Smoke* workflow → green
+- [x] **User:** add `KAGGLE_USERNAME` + `KAGGLE_KEY` (docs/SECRETS.md)
+- [x] **User:** run *Secrets Liveness* workflow → green (run 49594010100)
 - [x] Spike dispatch workflow (Actions pushes→runs→fetches spike kernels on Kaggle)
+- [~] *Kaggle Smoke* workflow → green (re-run pending with final credentials)
 - [ ] Hot-swap spike on a stand-in base (llama.cpp alias swap) — needs Kaggle
       or local machine with internet
-- [ ] Backend spike results (T4 vs TPU) + optimizer A/B results → recorded here
+- [x] Backend spike results + optimizer A/B results → recorded below (TPU run pending)
+
+### Step-0 spike results (Kaggle, 2× Tesla T4, bf16 ✓, torch 2.11+cu130)
+
+Backend spike — MoE tiny (d256, 6L, 8 experts top-2), B=8 × T=512 × 10 steps:
+
+| metric | value |
+|---|---|
+| throughput | **15,698 tokens/s** (2.61 s for 40,960 tokens) |
+| final loss | 5.1213 (identical to local CPU run → device determinism ✓) |
+
+Optimizer spike — dense (d256, 6L, d_ff512), 40 steps each:
+
+| optimizer | seconds | final loss | peak VRAM |
+|---|---|---|---|
+| **AdamW** | **1.67** | 1.0457 | 488.6 MB |
+| Adafactor | 1.82 | 0.1119 | 457.8 MB |
+| Muon | 2.34 | 1.0252 | 473.2 MB |
+
+**Stack decisions (ARCH §6/§13):**
+- **Default optimizer: AdamW** for TROC-S dense baseline (fastest at reference scale).
+- **Adafactor = scale-up candidate**: same speed, less state (O(m+n) vs O(2mn)),
+  and it wins the synthetic task — revisit at ≥1B where 2.2B×Adam ≈ 26 GB won't fit T4.
+- **Muon deferred**: slowest here (Newton-Schulz overhead) + known MLA structural
+  misalignment in the 2026 literature; re-evaluate only on block-aligned stacks.
+- Backend: T4 path proven end-to-end (push→run→metrics). TPU session run still pending.
 
 ## Phase 1 — Data
-[x] Data pipeline core + tests (source registry w/ blocklist, Gutenberg
+- [x] Data pipeline core + tests (source registry w/ blocklist, Gutenberg
     strip/normalize/quality, MinHash dedup, fertility gate, sha256 manifest)
-[ ] Fetch jobs (Actions, network-enabled) pulling registry sources
-[ ] Corpus v1 (≥500M clean tokens), license manifest, fertility gate,
+- [ ] Fetch jobs (Actions, network-enabled) pulling registry sources
+- [ ] Corpus v1 (≥500M clean tokens), license manifest, fertility gate,
     yield gate, per-language report → versioned Kaggle Dataset
 
 ## Phase 2 — Dense baseline (TROC-S)
-[ ] Train end-to-end with resume kill-test green; eval suite live;
+- [ ] Train end-to-end with resume kill-test green; eval suite live;
     teacher loop running per cycle
 
 ## Phase 3 — Scale + long context
-[ ] 100M scale-up, ctx curriculum 8k→32k, needle@32k > 90%
+- [ ] 100M scale-up, ctx curriculum 8k→32k, needle@32k > 90%
 
 ## Phase 4 — MoE onion
-[ ] Dense→MoE conversion checkpoint, language ring added post-freeze,
+- [ ] Dense→MoE conversion checkpoint, language ring added post-freeze,
     T0/T1 cartridge registry format + SFT stage data
 
 ## Phase 5 — 1M hybrid
-[ ] Sparse landmarks + retrieval ring + chunked prefill; needle@1M;
+- [ ] Sparse landmarks + retrieval ring + chunked prefill; needle@1M;
     3 GB RAM profile passes
 
 ## Phase 6 — Serve
-[ ] QAT int4, GGUF/ONNX export, hot-swap verified, ≥10 tok/s device profile
+- [ ] QAT int4, GGUF/ONNX export, hot-swap verified, ≥10 tok/s device profile
 
 ## Phase 7 — Teacher v2 + modules
-[ ] LLM-as-judge evals, T1 factory (one module per quota slice),
+- [ ] LLM-as-judge evals, T1 factory (one module per quota slice),
     bundles + interference cards, optional GRPO
