@@ -64,9 +64,12 @@ import json, sys, pathlib
 d, src, full, corpus = sys.argv[1:5]
 meta = json.loads(pathlib.Path(d, src).read_text())
 meta["id"] = full
+# Kaggle 409s SaveKernel when the title doesn't slugify to the id slug
+# ("title does not resolve to the specified id") — force slug-exact title.
+meta["title"] = full.split("/", 1)[1]
 meta["dataset_sources"] = [corpus]
 pathlib.Path(d, "kernel-metadata.json").write_text(json.dumps(meta, indent=2))
-print(f"metadata id → {full}; dataset → {corpus}")
+print(f"metadata id → {full}; title → {meta['title']}; dataset → {corpus}")
 PY
 
 # ---- push (this also STARTS the run) ------------------------------------- #
