@@ -184,7 +184,7 @@ class MoEFFN(nn.Module):
         if self.training:
             # router z-loss (stability); added to the total loss by the model
             self._last_z = torch.logsumexp(logits, dim=-1).pow(2).mean()
-        return out
+        return out.view(B, T, d)
 
     def z_loss(self) -> torch.Tensor:
         return getattr(self, "_last_z", torch.tensor(0.0))

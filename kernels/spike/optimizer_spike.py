@@ -47,8 +47,10 @@ class Adafactor(nn.Module):
             if p.dim() >= 2:
                 vr = st.setdefault("vr", torch.zeros(p.shape[0], 1, device=p.device))
                 vc = st.setdefault("vc", torch.zeros(1, p.shape[1], device=p.device))
-                vr.mul_(self.beta2).addcmul_(g, g, value=1 - self.beta2)  # rows
-                vc.mul_(self.beta2).addcmul_(g, g, value=1 - self.beta2)  # cols
+                g2 = g * g
+                # row variance = mean over columns; col variance = mean over rows
+                vr.mul_(self.beta2).add_(g2.mean(dim=1, keepdim=True) * (1 - self.beta2))
+                vc.mul_(self.beta2).add_(g2.mean(dim=0, keepdim=True) * (1 - self.beta2))
                 r = torch.rsqrt(vr / (vr.mean() + self.eps) + self.eps)
                 c = torch.rsqrt(vc / (vc.mean() + self.eps) + self.eps)
                 p.add_(-self.lr * g * r * c)
