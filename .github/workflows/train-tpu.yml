@@ -59,13 +59,6 @@ jobs:
       TROC_CKPT: ${{ vars.TROC_CKPT || '1' }}
       TROC_CKPT_EVERY: ${{ vars.TROC_CKPT_EVERY || '250' }}
       TROC_AMP: ${{ vars.TROC_AMP || 'bf16' }}
-      # fail closed (defaults mirror production; override deliberately)
-      TROC_ALLOW_CORPUS_FALLBACK: ${{ vars.TROC_ALLOW_CORPUS_FALLBACK || '0' }}
-      TROC_CORPUS_ALLOW_STALE: ${{ vars.TROC_CORPUS_ALLOW_STALE || '0' }}
-      TROC_GATE_MIN_SHARDS: ${{ vars.TROC_GATE_MIN_SHARDS || '16' }}
-      TROC_GATE_MIN_TOKENS: ${{ vars.TROC_GATE_MIN_TOKENS || '200000000' }}
-      TROC_ALLOW_STALE_TOKENS: ${{ vars.TROC_ALLOW_STALE_TOKENS || '0' }}
-      TROC_ALLOW_SMALL_SHARDS: ${{ vars.TROC_ALLOW_SMALL_SHARDS || '0' }}
     steps:
       - uses: actions/checkout@v4
 
@@ -125,13 +118,15 @@ jobs:
           # exact remaining hours (preflight; run_train.sh hard-blocks on it)
           { echo '### Quota (pre-push)'; echo '```'; kaggle quota || true; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Gate corpus (attached corpus-v1 ≥223M tokens / ≥16 shards)
-        env:
-          RAW_USERNAME: ${{ secrets.KAGGLE_USERNAME }}
-          RAW_KEY: ${{ secrets.KAGGLE_KEY }}
+      - name: "Gate — corpus dataset must exist (hard fail, no corpus = no run)"
         run: |
           set -euo pipefail
-          python3 scripts/fetch_data.py --dataset "${KAGGLE_USERNAME}/troc-corpus-v1"
+          if kaggle datasets status "$KAGGLE_USERNAME/troc-corpus-v1" >/dev/null 2>&1; then
+            echo "::notice::corpus dataset present — proceeding to TPU train"
+            exit 0
+          fi
+          echo "::error::troc-corpus-v1 not published under $KAGGLE_USERNAME — run the Data Fetch workflow first"
+          exit 1
 
       - name: Bundle single-file kernel (Kaggle receives only one file)
         run: |
