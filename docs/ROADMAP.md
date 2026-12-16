@@ -19,7 +19,7 @@ Legend: [x] done · [~] in progress · [ ] not started
 - [x] **User:** add `KAGGLE_USERNAME` + `KAGGLE_KEY` (docs/SECRETS.md)
 - [x] **User:** run *Secrets Liveness* workflow → green (run 49594010100)
 - [x] Spike dispatch workflow (Actions pushes→runs→fetches spike kernels on Kaggle)
-- [~] *Kaggle Smoke* workflow → green (re-run pending with final credentials)
+- [x] *Kaggle Smoke* workflow → green (run 49697326673 — API reachable with stored creds)
 - [ ] Hot-swap spike on a stand-in base (llama.cpp alias swap) — needs Kaggle
       or local machine with internet
 - [x] Backend spike results + optimizer A/B results → recorded below (TPU run pending)
