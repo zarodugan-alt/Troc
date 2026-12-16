@@ -49,13 +49,18 @@ def build_rope(head_dim: int, fraction: float, theta: float, seq: int, device, d
 
 
 def apply_rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, rot_dim: int) -> torch.Tensor:
-    # x: (B, H, T, D)
-    x1, x2 = x[..., :rot_dim], x[..., rot_dim:]
+    # x: (B, H, T, D); cos/sin: (T, rot_dim/2) — rotate-half over the first
+    # rot_dim dims, everything past rot_dim passes through untouched.
+    if rot_dim <= 0:
+        return x
+    half = rot_dim // 2
+    x1, x2 = x[..., :half], x[..., half:rot_dim]
+    tail = x[..., rot_dim:]
     cos = cos[None, None, :, :]
     sin = sin[None, None, :, :]
     out1 = x1 * cos - x2 * sin
     out2 = x2 * cos + x1 * sin
-    return torch.cat([out1, out2], dim=-1)
+    return torch.cat([out1, out2, tail], dim=-1)
 
 
 # --------------------------------------------------------------------------- #
@@ -179,7 +184,7 @@ class MoEFFN(nn.Module):
         if self.training:
             # router z-loss (stability); added to the total loss by the model
             self._last_z = torch.logsumexp(logits, dim=-1).pow(2).mean()
-        return out
+        return out.view(B, T, d)
 
     def z_loss(self) -> torch.Tensor:
         return getattr(self, "_last_z", torch.tensor(0.0))

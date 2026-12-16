@@ -58,6 +58,14 @@ def test_router_conditioning_hook_changes_routing():
     cfg = tiny_config(moe_enabled=True, n_experts=8, top_k=2,
                       expert_d_ff=64, shared_d_ff=128)
     ffn = MoEFFN(cfg).eval()
+    # SwiGLU.down is zero-init by design → FFN output would be identically 0
+    # and no routing change could ever show. Randomize only the down projs
+    # (cond_proj must stay zero for the first assertion).
+    from troc.model import SwiGLU
+    with torch.no_grad():
+        for m in ffn.modules():
+            if isinstance(m, SwiGLU):
+                m.down.weight.normal_(0, 0.02)
     x = torch.randn(2, 8, cfg.d_model)
     cond = torch.randn(2, cfg.cond_dim)
 
@@ -104,6 +112,10 @@ def test_window_vs_global_masks_differ():
     cfg = tiny_config(n_layers=2, global_every=2, window=8, d_model=64,
                       n_heads=2, n_kv_heads=2, head_dim=32)
     attn = Attention(cfg).eval()
+    # o.weight is zero-init by design → attention output would be identically 0
+    # for every mask. Randomize it so the mask actually shapes the output.
+    import torch.nn as nn
+    nn.init.normal_(attn.o.weight, std=0.02)
     T = 32
     x = torch.randn(1, T, cfg.d_model)
     cos, sin, rot = __import__("troc.model", fromlist=["build_rope"]).build_rope(

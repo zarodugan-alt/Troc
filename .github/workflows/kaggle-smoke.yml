@@ -5,10 +5,11 @@ name: Kaggle Smoke
 
 on:
   workflow_dispatch:
-  # Self-trigger: a main-push touching this workflow re-runs the connectivity
-  # smoke test (read-only Kaggle API calls, no GPU quota consumed).
+  # Self-trigger: a push touching this workflow re-runs the connectivity smoke
+  # test (read-only Kaggle API calls, no GPU quota consumed). arena/** lets the
+  # run be verified on the branch BEFORE merging.
   push:
-    branches: [main]
+    branches: [main, "arena/**"]
     paths:
       - .github/workflows/kaggle-smoke.yml
 

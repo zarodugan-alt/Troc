@@ -9,9 +9,14 @@ name: Kaggle Spikes
 on:
   workflow_dispatch:
   push:
-    branches: [main]
+    # arena/** lets the run be verified on the branch BEFORE merging
+    branches: [main, "arena/**"]
     paths:
       - .github/workflows/spike.yml
+      - scripts/run_spike.sh
+      - scripts/bundle_spike.py
+      - kernels/spike/**
+      - troc/**
 
 concurrency:
   group: kaggle-spike
@@ -86,8 +91,33 @@ jobs:
               with open(os.environ["GITHUB_ENV"], "a") as f:
                   f.write(f"KAGGLE_USERNAME={user}\n")
                   f.write(f"KAGGLE_KEY={key}\n")
+          print(f"::notice::credential files written: {', '.join(written)}")
+          print(f"::notice::username looks like a handle: {bool(user) and not user.upper().startswith('KGAT')}; key KGAT-prefixed: {key.upper().startswith('KGAT')}; username KGAT-prefixed: {user.upper().startswith('KGAT')}")
+          if user.upper().startswith("KGAT"):
+              print("::error::KAGGLE_USERNAME starts with KGAT — the two secrets are SWAPPED (username must be your Kaggle handle, key/token goes in KAGGLE_KEY)")
           print(f"credential files written: {', '.join(written)} (values hidden)")
           PY
+
+      - name: Verify credentials and drop broken access_token
+        run: |
+          set +e
+          # If auth works as-is, nothing to do.
+          if kaggle kernels list --mine --page-size 1 >/dev/null 2>&1; then
+            echo "::notice::auth verified as-is (token + legacy both acceptable)"
+            exit 0
+          fi
+          # If a bad access_token is the blocker, remove it — legacy kaggle.json works.
+          if [ -f ~/.kaggle/access_token ]; then
+            mv ~/.kaggle/access_token /tmp/at.bak
+            if kaggle kernels list --mine --page-size 1 >/dev/null 2>&1; then
+              rm -f /tmp/at.bak
+              echo "::notice::auth verified after REMOVING ~/.kaggle/access_token — the KAGGLE_API_TOKEN secret (or token file) is invalid; delete that secret or regenerate the token at kaggle.com/settings/api"
+              exit 0
+            fi
+            mv /tmp/at.bak ~/.kaggle/access_token   # keep it so preflight probes can isolate
+          fi
+          echo "::notice::auth NOT verified in prepare step — deferring to preflight diagnostics"
+          exit 0
 
       - name: Auth preflight (read-only, retried)
         run: |
@@ -98,7 +128,7 @@ jobs:
           [ -n "${KAGGLE_USERNAME:-}" ] && U=yes || U=no
           [ -n "${KAGGLE_KEY:-}" ] && K=yes || K=no
           echo "::notice::preflight env: KAGGLE_USERNAME=${U} KAGGLE_KEY=${K}"
-          ls -la ~/.kaggle/ 2>/dev/null | sed 's/^/config-dir: /' || echo "config-dir: MISSING"
+          echo "::notice::config dir contents: $(ls ~/.kaggle/ 2>/dev/null | tr '\n' ' ' || echo MISSING)"
           CODE=1; OUT=""
           for attempt in 1 2 3; do
             OUT=$(kaggle kernels list --mine --page-size 3 2>&1)
@@ -108,8 +138,20 @@ jobs:
             [ "$attempt" -lt 3 ] && sleep 10
           done
           if [ "$CODE" -ne 0 ]; then
+            echo "::notice::kaggle said: $(echo "$OUT" | tr '\n' '|' | cut -c1-800)"
+            # Isolate which credential path is rejected
+            if [ -f ~/.kaggle/access_token ]; then
+              OUTA=$(env -u KAGGLE_USERNAME -u KAGGLE_KEY kaggle kernels list --mine --page-size 1 2>&1); CA=$?
+              echo "::notice::token-only probe exit=${CA} first-line: $(echo "$OUTA" | head -1 | cut -c1-200)"
+            else
+              echo "::notice::token-only probe: no access_token file (key not KGAT-prefixed?)"
+            fi
+            mv ~/.kaggle/access_token /tmp/at.bak 2>/dev/null
+            OUTB=$(kaggle kernels list --mine --page-size 1 2>&1); CB=$?
+            mv /tmp/at.bak ~/.kaggle/access_token 2>/dev/null
+            echo "::notice::legacy-only probe exit=${CB} first-line: $(echo "$OUTB" | head -1 | cut -c1-200)"
             if echo "$OUT" | grep -qi "Authentication required"; then
-              echo "::error::Kaggle API returned 401 — the credential VALUES were rejected. Fix: regenerate the token at kaggle.com/settings/api (starts with KGAT), put it in KAGGLE_KEY (or KAGGLE_API_TOKEN secret), and set KAGGLE_USERNAME to the exact username on your Kaggle Account page (not the display name)."
+              echo "::error::Kaggle API 401 — credential VALUES rejected. Regenerate token at kaggle.com/settings/api (KGAT…) into KAGGLE_KEY; KAGGLE_USERNAME = exact handle from Account page (kaggle.com/<handle>, not display name); account must be phone-verified."
             else
               FIRST=$(echo "$OUT" | head -3 | tr '\n' '|' | cut -c1-400)
               echo "::error::kaggle failed → ${FIRST}"
@@ -120,11 +162,14 @@ jobs:
           echo "Auth OK. Your kernels:"; echo "$OUT" | head -5
           exit 0
 
-      - name: Bundle troc package
+      - name: Bundle troc into single-file spike scripts
         run: |
-          rm -rf kernels/spike/troc
-          cp -r troc kernels/spike/troc
-          find kernels/spike -name __pycache__ -type d -exec rm -rf {} + 2>/dev/null || true
+          # kaggle push uploads only code_file text → flatten troc + spike into one file
+          rm -rf kernels/spike/troc kernels/spike/__pycache__
+          python3 scripts/bundle_spike.py kernels/spike/backend_spike.py kernels/spike/backend_spike_full.py
+          python3 scripts/bundle_spike.py kernels/spike/optimizer_spike.py kernels/spike/optimizer_spike_full.py
+          python3 -m py_compile kernels/spike/backend_spike_full.py kernels/spike/optimizer_spike_full.py
+          echo "bundles ready:"; ls -la kernels/spike/*_full.py
 
       - name: Run backend spike (push → poll → fetch)
         env:

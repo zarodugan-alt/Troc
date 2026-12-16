@@ -1,7 +1,7 @@
 {
   "id": "zarodugan-alt/troc-spike-backend",
   "title": "TROC Spike Backend",
-  "code_file": "backend_spike.py",
+  "code_file": "backend_spike_full.py",
   "language": "python",
   "kernel_type": "script",
   "is_private": true,
@@ -10,5 +10,8 @@
   "dataset_sources": [],
   "competition_sources": [],
   "kernel_sources": [],
-  "keywords": ["troc", "spike"]
+  "keywords": [
+    "troc",
+    "spike"
+  ]
 }

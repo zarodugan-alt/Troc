@@ -47,8 +47,10 @@ class Adafactor(nn.Module):
             if p.dim() >= 2:
                 vr = st.setdefault("vr", torch.zeros(p.shape[0], 1, device=p.device))
                 vc = st.setdefault("vc", torch.zeros(1, p.shape[1], device=p.device))
-                vr.mul_(self.beta2).addcmul_(g, g, value=1 - self.beta2)  # rows
-                vc.mul_(self.beta2).addcmul_(g, g, value=1 - self.beta2)  # cols
+                g2 = g * g
+                # row variance = mean over columns; col variance = mean over rows
+                vr.mul_(self.beta2).add_(g2.mean(dim=1, keepdim=True) * (1 - self.beta2))
+                vc.mul_(self.beta2).add_(g2.mean(dim=0, keepdim=True) * (1 - self.beta2))
                 r = torch.rsqrt(vr / (vr.mean() + self.eps) + self.eps)
                 c = torch.rsqrt(vc / (vc.mean() + self.eps) + self.eps)
                 p.add_(-self.lr * g * r * c)
@@ -94,7 +96,10 @@ class Muon(nn.Module):
             g = p.grad
             if g is None:
                 continue
-            m = self.mom[p]
+            m = self.mom.get(p)
+            if m is None or m.device != p.device:
+                m = torch.zeros_like(p)
+                self.mom[p] = m
             m.mul_(self.momentum).add_(g)
             g_hat = m.clone()
             if p.dim() >= 2 and min(p.shape) > 4:
@@ -117,10 +122,12 @@ def _synthetic_batch(cfg, b=8, t=256, seed=0):
 def run(name: str, make_opt, cfg) -> dict:
     torch.manual_seed(0)
     model = TROCTiny(cfg)
-    opt = make_opt(model.parameters())
     x, y = _synthetic_batch(cfg)
     if torch.cuda.is_available():
         model, x, y = model.cuda(), x.cuda(), y.cuda()
+    # build the optimizer AFTER the device move: Muon pre-allocates momentum
+    # buffers with zeros_like(p) and they must live on the same device
+    opt = make_opt(model.parameters())
 
     for _ in range(3):  # warmup
         loss = model(x, targets=y)["loss"]
@@ -157,7 +164,8 @@ def run(name: str, make_opt, cfg) -> dict:
 
 
 def main() -> None:
-    cfg = tiny_config(d_model=256, n_layers=6, d_ff=512, vocab_size=1024 + 512)
+    cfg = tiny_config(d_model=256, n_layers=6, d_ff=512, vocab_size=1024 + 512,
+                      n_heads=8)
     results = []
     results.append(run("adamw", lambda p: torch.optim.AdamW(p, lr=3e-4), cfg))
     results.append(run("adafactor", lambda p: Adafactor(p, lr=3e-3), cfg))
