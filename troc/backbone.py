@@ -72,6 +72,56 @@ class ChunkIndexer(nn.Module):
 
 
 # --------------------------------------------------------------------------- #
+# decode cache (TROC1.generate)
+# --------------------------------------------------------------------------- #
+class AttnCache:
+    """Per-layer KV cache for incremental decode.
+
+    plain layers store GQA (k, v) — already RoPE'd at insert — trimmed to
+    the last `window+1` positions (window=0 → everything). MLA layers store
+    the computed nope keys, rotated decoupled-rope keys and values for the
+    window, plus per-chunk accumulators (sums of normed hidden states and
+    rotated rope keys) so chunk summaries are materialized exactly once,
+    only for chunks strictly before the query's chunk — same causality rule
+    as the batched forward.
+    """
+
+    def __init__(self, kind: str, window: int):
+        self.kind = kind                     # "plain" | "mla"
+        self.window = window                 # 0 = keep everything
+        self.n = 0                           # absolute tokens appended
+        self.k: torch.Tensor | None = None   # plain: (B,KV,T,D) · mla: nope
+        self.v: torch.Tensor | None = None
+        self.rope_k: torch.Tensor | None = None   # mla only: (B,T,rd)
+        if kind == "mla":
+            self.h_sum: dict[int, torch.Tensor] = {}
+            self.rope_sum: dict[int, torch.Tensor] = {}
+            self.counts: dict[int, int] = {}
+            self.summaries: dict[int, tuple[torch.Tensor, ...]] = {}
+
+    @property
+    def cap(self) -> int | None:
+        return None if self.window == 0 else self.window + 1
+
+    def append(self, k: torch.Tensor, v: torch.Tensor,
+               rope_k: torch.Tensor | None = None) -> None:
+        self.k = k if self.k is None else torch.cat([self.k, k], dim=2)
+        self.v = v if self.v is None else torch.cat([self.v, v], dim=2)
+        if rope_k is not None:
+            self.rope_k = (
+                rope_k if self.rope_k is None
+                else torch.cat([self.rope_k, rope_k], dim=1)
+            )
+        self.n += k.shape[2]
+        cap = self.cap
+        if cap is not None and self.k.shape[2] > cap:
+            self.k = self.k[:, :, -cap:]
+            self.v = self.v[:, :, -cap:]
+            if self.rope_k is not None:
+                self.rope_k = self.rope_k[:, -cap:]
+
+
+# --------------------------------------------------------------------------- #
 # MLA-lite attention (global layers when mla_latent_dim > 0)
 # --------------------------------------------------------------------------- #
 class MLAAttention(nn.Module):
@@ -122,6 +172,7 @@ class MLAAttention(nn.Module):
         sin: torch.Tensor,
         rot_dim: int,
         indexer: ChunkIndexer | None = None,
+        cache: AttnCache | None = None,
     ) -> torch.Tensor:
         B, T, d = x.shape
         H, KV, D, rd = self.H, self.KV, self.D, self.rope_dim
@@ -135,6 +186,10 @@ class MLAAttention(nn.Module):
         k_rope = self.k_rope(x)                                # (B, T, rd)
         k_rope = apply_rope(k_rope.unsqueeze(1), cos, sin, rot_dim).squeeze(1)
         v = self.v(lat).view(B, T, KV, D).transpose(1, 2)
+
+        if cache is not None:
+            return self.o(self._score_cached(
+                x, q, k_nope, k_rope, v, window, indexer, cache))
 
         if KV != H:
             k_nope = k_nope.repeat_interleave(rep, dim=1)
@@ -197,6 +252,103 @@ class MLAAttention(nn.Module):
             if KV != H:
                 v_sum = v_sum.repeat_interleave(rep, dim=1)
             vs.append(v_sum)
+
+        v_full = torch.cat(vs, dim=-2)
+        if self.cfg.logit_softcap > 0:
+            cap = self.cfg.logit_softcap
+            scores = cap * torch.tanh(scores / cap)
+        attn = F.softmax(scores.float(), dim=-1).to(v_full.dtype)
+        attn = self.drop(attn)
+        out = torch.matmul(attn, v_full)
+        out = out.transpose(1, 2).contiguous().view(B, T, H * D)
+        return self.o(out)
+
+    def _score_cached(self, x, q, k_nope, k_rope, v, window, indexer, cache):
+        """Decode path: accumulate chunk state, append window keys, score
+        new queries against real tokens + materialized earlier-chunk
+        summaries (same `summary_chunk < query_chunk` rule as the forward).
+        """
+        B, T, d = x.shape
+        H, KV, D, rd = self.H, self.KV, self.D, self.rope_dim
+        nope, rep = self.nope_dim, H // KV
+        cs = self.cfg.chunk_size
+        base = cache.n                                  # absolute pos of x[:, 0]
+
+        # per-chunk accumulators (never trimmed — summaries outlive the window)
+        if indexer is not None and cs > 0:
+            for i in range(T):
+                c = (base + i) // cs
+                if c not in cache.h_sum:
+                    cache.h_sum[c] = x.new_zeros(B, d)
+                    cache.rope_sum[c] = k_rope.new_zeros(B, rd)
+                    cache.counts[c] = 0
+                cache.h_sum[c] = cache.h_sum[c] + x[:, i]
+                cache.rope_sum[c] = cache.rope_sum[c] + k_rope[:, i]
+                cache.counts[c] += 1
+
+        cache.append(k_nope, v, rope_k=k_rope)
+        n = cache.n
+        K, V, R = cache.k, cache.v, cache.rope_k
+        N = K.shape[2]
+        if KV != H:
+            Ke = K.repeat_interleave(rep, dim=1)
+            Ve = V.repeat_interleave(rep, dim=1)
+        else:
+            Ke, Ve = K, V
+        KF = torch.cat(
+            [R.unsqueeze(1).expand(-1, H, -1, -1), Ke], dim=-1
+        )                                                # (B, H, N, D) [rope|nope]
+        scores = torch.matmul(q, KF.transpose(-2, -1)) / math.sqrt(D)
+        if self._mscale != 1.0:
+            scores = scores * self._mscale
+        cur = base + torch.arange(T, device=x.device)
+        stored = torch.arange(n - N, n, device=x.device)
+        dist = cur[:, None] - stored[None, :]
+        mask = dist >= 0
+        if window > 0:
+            mask = mask & (dist <= window)
+        scores = scores.masked_fill(~mask[None, None, :, :], float("-inf"))
+        vs = [Ve]
+
+        # materialize summaries for every chunk strictly before the last
+        # query's chunk (contiguous positions ⇒ those chunks are complete)
+        if indexer is not None and cs > 0:
+            for c in range((n - 1) // cs):
+                if c in cache.summaries or cache.counts.get(c, 0) == 0:
+                    continue
+                cnt = cache.counts[c]
+                s_lat = indexer((cache.h_sum[c] / cnt).unsqueeze(1))   # (B,1,L)
+                kn = self.k_norm(
+                    self.k_up(s_lat).view(B, 1, KV, nope).transpose(1, 2)
+                )
+                vs_s = self.v(s_lat).view(B, 1, KV, D).transpose(1, 2)
+                rp = (cache.rope_sum[c] / cnt).unsqueeze(1)            # (B,1,rd)
+                cache.summaries[c] = (kn, rp, vs_s)
+            if cache.summaries:
+                cids = sorted(cache.summaries)
+                # stored shapes: kn/vs (B,KV,1,D) → concat on the summary
+                # slot (dim 2); rp (B,1,rd) → concat on dim 1
+                kn_s = torch.cat(
+                    [cache.summaries[c][0] for c in cids], dim=2
+                )                                                      # (B,KV,S,nope)
+                rp_s = torch.cat([cache.summaries[c][1] for c in cids], dim=1)
+                vs_s = torch.cat([cache.summaries[c][2] for c in cids], dim=2)
+                if KV != H:
+                    kn_s = kn_s.repeat_interleave(rep, dim=1)
+                    vs_s = vs_s.repeat_interleave(rep, dim=1)
+                ks_full = torch.cat(
+                    [rp_s.unsqueeze(1).expand(-1, H, -1, -1), kn_s], dim=-1
+                )
+                scores_s = torch.matmul(q, ks_full.transpose(-2, -1)) / math.sqrt(D)
+                if self._mscale != 1.0:
+                    scores_s = scores_s * self._mscale
+                cid_t = torch.tensor(cids, device=x.device)
+                allow = cid_t[None, :] < (cur // cs)[:, None]          # (T, S)
+                scores_s = scores_s.masked_fill(
+                    ~allow[None, None, :, :], float("-inf")
+                )
+                scores = torch.cat([scores, scores_s], dim=-1)
+                vs.append(vs_s)
 
         v_full = torch.cat(vs, dim=-2)
         if self.cfg.logit_softcap > 0:
@@ -318,6 +470,18 @@ class _nullctx:
         return False
 
 
+def _sample(logits: torch.Tensor, temperature: float, top_k: int) -> torch.Tensor:
+    """Greedy (temperature<=0) or temperature/top-k sampling → (B, 1)."""
+    if temperature <= 0.0:
+        return logits.argmax(dim=-1, keepdim=True)
+    logits = logits / temperature
+    if top_k and top_k < logits.size(-1):
+        thresh = torch.topk(logits, top_k, dim=-1).values[..., -1:]
+        logits = logits.masked_fill(logits < thresh, float("-inf"))
+    probs = F.softmax(logits, dim=-1)
+    return torch.multinomial(probs, num_samples=1)
+
+
 # --------------------------------------------------------------------------- #
 # MTP head (§3: 1–2 lightweight next-k heads → training signal + native draft)
 # --------------------------------------------------------------------------- #
@@ -361,12 +525,13 @@ class TROC1Block(nn.Module):
         rot_dim: int,
         cond: torch.Tensor | None = None,
         indexer: ChunkIndexer | None = None,
+        cache: AttnCache | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         h = self.norm1(x)
         if isinstance(self.attn, MLAAttention):
-            a = self.attn(h, self.window, cos, sin, rot_dim, indexer)
+            a = self.attn(h, self.window, cos, sin, rot_dim, indexer, cache=cache)
         else:
-            a = self.attn(h, self.window, cos, sin, rot_dim)
+            a = self.attn(h, self.window, cos, sin, rot_dim, cache=cache)
         x = x + a
         z = None
         h2 = self.norm2(x)
@@ -428,26 +593,33 @@ class TROC1(nn.Module):
         input_ids: torch.Tensor,               # (B, T)
         cond: torch.Tensor | None = None,      # (B, cond_dim) module conditioning
         targets: torch.Tensor | None = None,   # (B, T) — same ids as input_ids
+        cache: list[AttnCache] | None = None,  # decode-only (see generate)
     ) -> dict[str, Any]:
+        if cache is not None and targets is not None:
+            raise ValueError("cache is decode-only (generate); pass targets=None")
         B, T = input_ids.shape
         x = self.drop(self.embed(input_ids))
+        offset = cache[0].n if cache else 0     # absolute position of token 0
         cos, sin, rot_dim = build_rope(
             self.cfg.head_dim, self.cfg.rope_fraction, self.cfg.rope_theta,
-            T, input_ids.device, x.dtype,
+            offset + T, input_ids.device, x.dtype,
             scaling=self.cfg.rope_scaling, scale=self.cfg.rope_scale,
         )
+        if offset:
+            cos, sin = cos[offset:], sin[offset:]
 
         # aux-free router bias: apply the PREVIOUS step's load stats exactly
         # once, before this step's routing (checkpoint-safe by construction).
-        if self.training:
+        if self.training and cache is None:
             for blk in self.blocks:
                 if isinstance(blk.ffn, TROC1MoE):
                     blk.ffn.apply_pending_bias_update()
 
         zs: list[torch.Tensor] = []
-        for blk in self.blocks:
+        for i, blk in enumerate(self.blocks):
             indexer = self._indexer_for(blk)
-            if self.grad_checkpoint and self.training:
+            blk_cache = cache[i] if cache is not None else None
+            if self.grad_checkpoint and self.training and cache is None:
                 from torch.utils.checkpoint import checkpoint
 
                 x, z = checkpoint(
@@ -455,7 +627,7 @@ class TROC1(nn.Module):
                     use_reentrant=False,
                 )
             else:
-                x, z = blk(x, cos, sin, rot_dim, cond, indexer)
+                x, z = blk(x, cos, sin, rot_dim, cond, indexer, cache=blk_cache)
             if z is not None:
                 zs.append(z)
 
@@ -500,6 +672,47 @@ class TROC1(nn.Module):
         return total / len(self.mtp_heads)
 
     # ------------------------------------------------------------------ #
+    def new_cache(self) -> list[AttnCache]:
+        """Fresh per-layer decode caches (one call per generate())."""
+        return [
+            AttnCache("mla" if isinstance(blk.attn, MLAAttention) else "plain",
+                      blk.window)
+            for blk in self.blocks
+        ]
+
+    @torch.no_grad()
+    def generate(
+        self,
+        prompt_ids: torch.Tensor,              # (B, T_prompt)
+        max_new_tokens: int = 64,
+        temperature: float = 0.0,              # 0 → greedy
+        top_k: int = 0,
+        eos_id: int | None = None,
+        seed: int | None = None,
+    ) -> torch.Tensor:
+        """Incremental decode with the KV cache: prefill the prompt in one
+        pass, then one cached step per token. Returns prompt + generated
+        ids (stops early if every batch row emits `eos_id`)."""
+        if seed is not None:
+            torch.manual_seed(seed)
+        was_training = self.training
+        self.eval()
+        try:
+            caches = self.new_cache()
+            ids = prompt_ids
+            logits = self(ids, cache=caches)["logits"][:, -1, :]
+            for i in range(max_new_tokens):
+                nxt = _sample(logits, temperature, top_k)           # (B, 1)
+                ids = torch.cat([ids, nxt], dim=1)
+                if eos_id is not None and bool((nxt == eos_id).all()):
+                    break
+                if i < max_new_tokens - 1:
+                    logits = self(nxt, cache=caches)["logits"][:, -1, :]
+            return ids
+        finally:
+            if was_training:
+                self.train()
+
     def num_params(self, trainable_only: bool = False) -> int:
         return sum(
             p.numel() for p in self.parameters() if p.requires_grad or not trainable_only

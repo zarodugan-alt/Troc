@@ -102,7 +102,10 @@ class Attention(nn.Module):
         # zero-init output projection: residual stream starts as identity-ish
         nn.init.zeros_(self.o.weight)
 
-    def forward(self, x: torch.Tensor, window: int, cos, sin, rot_dim: int) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, window: int, cos, sin, rot_dim: int,
+                cache=None) -> torch.Tensor:
+        """cache=None → full pass (training/prefill); an AttnCache (backbone)
+        → append current K/V and score against the cached window (decode)."""
         B, T, _ = x.shape
         q = self.q(x).view(B, T, self.H, self.D).transpose(1, 2)
         k = self.k(x).view(B, T, self.KV, self.D).transpose(1, 2)
@@ -113,6 +116,9 @@ class Attention(nn.Module):
         if rot_dim > 0:
             q = apply_rope(q, cos, sin, rot_dim)
             k = apply_rope(k, cos, sin, rot_dim)
+
+        if cache is not None:
+            return self.o(self._score_cached(x, q, k, v, window, cache))
 
         if self.KV != self.H:                       # GQA: repeat kv heads
             rep = self.H // self.KV
@@ -140,6 +146,38 @@ class Attention(nn.Module):
         out = torch.matmul(attn, v)                 # (B, H, T, D)
         out = out.transpose(1, 2).contiguous().view(B, T, self.H * self.D)
         return self.o(out)
+
+    def _score_cached(self, x, q, k, v, window, cache):
+        """Decode path: append (KV-head, RoPE'd) K/V, score the new queries
+        against the stored window with an explicit position-distance mask."""
+        B, T, _ = x.shape
+        n0 = cache.n                                # absolute position of x[:, 0]
+        cache.append(k, v)                          # may trim to window+1
+        n = cache.n
+        K, V = cache.k, cache.v                     # (B, KV, N, D)
+        N = K.shape[2]
+        if self.KV != self.H:
+            rep = self.H // self.KV
+            K = K.repeat_interleave(rep, dim=1)
+            V = V.repeat_interleave(rep, dim=1)
+
+        scores = torch.matmul(q, K.transpose(-2, -1)) / math.sqrt(self.D)
+        if self._mscale != 1.0:
+            scores = scores * self._mscale
+        cur = n0 + torch.arange(T, device=x.device)
+        stored = torch.arange(n - N, n, device=x.device)
+        dist = cur[:, None] - stored[None, :]
+        mask = dist >= 0
+        if window > 0:
+            mask = mask & (dist <= window)
+        scores = scores.masked_fill(~mask[None, None, :, :], float("-inf"))
+        if self.cfg.logit_softcap > 0:
+            cap = self.cfg.logit_softcap
+            scores = cap * torch.tanh(scores / cap)
+        attn = F.softmax(scores.float(), dim=-1).to(V.dtype)
+        attn = self.drop(attn)
+        out = torch.matmul(attn, V)
+        return out.transpose(1, 2).contiguous().view(B, T, self.H * self.D)
 
 
 # --------------------------------------------------------------------------- #

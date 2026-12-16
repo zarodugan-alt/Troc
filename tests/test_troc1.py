@@ -240,6 +240,70 @@ def test_checkpoint_roundtrip():
 
 
 # --------------------------------------------------------------------------- #
+# generate() — KV-cached decode
+# --------------------------------------------------------------------------- #
+def test_generate_cache_matches_full_forward_greedy():
+    """The cached decode must produce byte-identical greedy tokens to
+    re-running the full forward over the whole prefix every step."""
+    cfg = small_cfg()
+    model = stimulate(TROC1(cfg)).eval()
+    prompt = batch(b=1, t=12, vocab=cfg.vocab_size, seed=4)
+    with torch.no_grad():
+        gen = model.generate(prompt, max_new_tokens=8, temperature=0.0)
+        ref = prompt.clone()
+        for _ in range(8):
+            lg = model(ref)["logits"][:, -1, :]
+            ref = torch.cat([ref, lg.argmax(dim=-1, keepdim=True)], dim=1)
+    assert gen.shape == (1, 12 + 8)
+    # crosses window=16 (eviction) and chunk=8 (summary materialization)
+    assert torch.equal(gen, ref), f"cached {gen.tolist()} != full {ref.tolist()}"
+
+
+def test_generate_seeded_sampling_deterministic_and_eos():
+    cfg = small_cfg()
+    model = stimulate(TROC1(cfg)).eval()
+    prompt = batch(b=1, t=8, vocab=cfg.vocab_size, seed=6)
+    a = model.generate(prompt, max_new_tokens=10, temperature=0.8,
+                       top_k=20, seed=123)
+    b = model.generate(prompt, max_new_tokens=10, temperature=0.8,
+                       top_k=20, seed=123)
+    assert torch.equal(a, b)                      # seeded sampling reproducible
+    assert a.shape == (1, 18)
+    # any in-vocab id is legal output (reserved specials included)
+    assert 0 <= int(a.min()) and int(a.max()) < cfg.vocab_size
+    # eos stops early: first generated token of the deterministic run
+    first = a[:, 8:9]
+    c = model.generate(prompt, max_new_tokens=10, temperature=0.8,
+                       top_k=20, seed=123, eos_id=int(first[0, 0]))
+    assert c.shape == (1, 9)
+    assert torch.equal(c[:, :9], a[:, :9])
+
+
+def test_generate_dense_without_mla():
+    """Plain-cache path (local + full-causal global layers, no summaries)."""
+    cfg = small_cfg(moe_enabled=False, mla_latent_dim=0,
+                    chunk_size=0, mtp_heads=0)
+    model = stimulate(TROC1(cfg)).eval()
+    prompt = batch(b=2, t=10, vocab=cfg.vocab_size, seed=8)
+    out = model.generate(prompt, max_new_tokens=5)
+    assert out.shape == (2, 15)
+    with torch.no_grad():
+        ref = prompt.clone()
+        for _ in range(5):
+            lg = model(ref)["logits"][:, -1, :]
+            ref = torch.cat([ref, lg.argmax(dim=-1, keepdim=True)], dim=1)
+    assert torch.equal(out, ref)
+
+
+def test_forward_cache_rejects_targets():
+    cfg = small_cfg()
+    model = TROC1(cfg)
+    ids = batch(vocab=cfg.vocab_size)
+    with pytest.raises(ValueError, match="decode-only"):
+        model(ids, targets=ids, cache=model.new_cache())
+
+
+# --------------------------------------------------------------------------- #
 # YaRN + adapter hooks + validation
 # --------------------------------------------------------------------------- #
 def test_yarn_scale1_identical_scale2_extends():
