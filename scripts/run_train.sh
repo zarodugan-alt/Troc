@@ -92,10 +92,26 @@ if echo "$PRE" | grep -qi "queued"; then
     echo "$PRE" | grep -qi "queued" || break
   done
   if echo "$PRE" | grep -qi "queued"; then
-    echo "::error::TPU slot still held after 45min — Kaggle CLI has no session-kill; wait for Kaggle's TTL or delete the never-run kernel manually."
-    exit 1
+    # Slot holder is our own never-run kernel's stale queue (Kaggle has no
+    # session-kill in the CLI). Reset = delete the kernel — but ONLY when
+    # it carries no checkpoints (working storage dies with the kernel).
+    FILES=$(kaggle kernels files "$FULL" 2>&1 || true)
+    echo "[slot-reset] files: $(echo "$FILES" | tr '\n' '|' | cut -c1-300)"
+    if echo "$FILES" | grep -qE "state\.pt|meta\.json|ckpt-"; then
+      echo "::error::TPU slot held AND ${FULL} has checkpoint files — refusing auto-delete (would destroy resume state). Free the session via the Kaggle UI, then re-run."
+      exit 1
+    fi
+    echo "::notice::no checkpoints on ${FULL} — deleting it to release the stale TPU queue"
+    if kaggle kernels delete "$FULL" -y; then
+      sleep 15
+      echo "::notice::deleted — pushing a fresh kernel into the freed slot"
+    else
+      echo "::error::kernels delete failed — cannot release the TPU slot"
+      exit 1
+    fi
+  else
+    echo "::notice::slot clear — pushing"
   fi
-  echo "::notice::slot clear — pushing"
 fi
 
 # ---- push (this also STARTS the run) ------------------------------------- #
