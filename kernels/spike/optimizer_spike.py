@@ -157,7 +157,8 @@ def run(name: str, make_opt, cfg) -> dict:
 
 
 def main() -> None:
-    cfg = tiny_config(d_model=256, n_layers=6, d_ff=512, vocab_size=1024 + 512)
+    cfg = tiny_config(d_model=256, n_layers=6, d_ff=512, vocab_size=1024 + 512,
+                      n_heads=8)
     results = []
     results.append(run("adamw", lambda p: torch.optim.AdamW(p, lr=3e-4), cfg))
     results.append(run("adafactor", lambda p: Adafactor(p, lr=3e-3), cfg))

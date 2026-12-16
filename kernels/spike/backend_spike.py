@@ -47,7 +47,8 @@ def main() -> None:
         use_amp, amp_dtype = True, torch.bfloat16
 
     cfg = tiny_config(moe_enabled=True, n_experts=8, top_k=2,
-                      expert_d_ff=128, shared_d_ff=256, d_model=256, n_layers=6)
+                      expert_d_ff=128, shared_d_ff=256, d_model=256, n_layers=6,
+                      n_heads=8)
     model = TROCTiny(cfg)
     opt = torch.optim.AdamW(model.parameters(), lr=3e-4)
 
