@@ -9,7 +9,8 @@ name: Kaggle Spikes
 on:
   workflow_dispatch:
   push:
-    branches: [main]
+    # arena/** lets the run be verified on the branch BEFORE merging
+    branches: [main, "arena/**"]
     paths:
       - .github/workflows/spike.yml
 
