@@ -59,17 +59,23 @@ else
 fi
 
 # ---- generate kernel-metadata.json: correct owner + attached corpus ------- #
-python3 - "$DIR" "$META_SRC" "$FULL" "$CORPUS_REF" <<'PY'
+python3 - "$DIR" "$META_SRC" "$FULL" "$CORPUS_REF" "$POOL" <<'PY'
 import json, sys, pathlib
-d, src, full, corpus = sys.argv[1:5]
+d, src, full, corpus, pool = sys.argv[1:6]
 meta = json.loads(pathlib.Path(d, src).read_text())
 meta["id"] = full
 # Kaggle 409s SaveKernel when the title doesn't slugify to the id slug
 # ("title does not resolve to the specified id") — force slug-exact title.
 meta["title"] = full.split("/", 1)[1]
 meta["dataset_sources"] = [corpus]
+if pool == "tpu":
+    # --accelerator sets machine_shape (authoritative); clear the GPU flag
+    # so the request cannot be read as a conflicting dual-accelerator job.
+    meta["enable_gpu"] = False
+    meta["enable_tpu"] = True
 pathlib.Path(d, "kernel-metadata.json").write_text(json.dumps(meta, indent=2))
-print(f"metadata id → {full}; title → {meta['title']}; dataset → {corpus}")
+print(f"metadata id → {full}; title → {meta['title']}; dataset → {corpus}; "
+      f"pool → {pool}")
 PY
 
 # ---- push (this also STARTS the run) ------------------------------------- #
@@ -93,17 +99,46 @@ fi
 
 # ---- poll status ---------------------------------------------------------- #
 # `kaggle kernels status` prints '<slug> has status "KernelWorkerStatus.X"'
+# QUEUED ≠ failure: TPU capacity queues can outlast the session window
+# (observed: 3h stuck QUEUED, quota untouched) — the queue gets its own
+# grace clock and the session budget starts only once RUNNING.
 echo "Polling ${FULL}…"
-POLL_MAX=$(( (SESSION_S + 59) / 60 ))   # one poll per minute
+QUEUE_GRACE_MIN=$(( (${QUEUE_GRACE_S:-5400} + 59) / 60 ))   # default 90 min
+SESSION_MIN=$(( (SESSION_S + 59) / 60 ))
+POLL_MAX=$(( QUEUE_GRACE_MIN + SESSION_MIN + 5 ))
 STATUS=""
+QMIN=0
+RMIN=0
+SEEN_RUNNING=0
 for i in $(seq 1 "$POLL_MAX"); do
   sleep 60
   # keep stderr: a 404/not-found must be visible, not silently "unknown"
   STATUS=$(kaggle kernels status "$FULL" 2>&1 || echo "STATUS_CMD_FAILED")
   LOW=$(echo "$STATUS" | tr '[:upper:]' '[:lower:]')
-  echo "  [t+${i}min] ${STATUS}"
+  echo "  [t+${i}min q=${QMIN} r=${RMIN}] ${STATUS}"
   case "$LOW" in
     *complete*|*success*) break ;;
+    *queued*|*starting*|*pending*)
+      QMIN=$((QMIN + 1))
+      case "$QMIN" in 10|30|60)
+        echo "::notice::still QUEUED after ${QMIN}min (TPU capacity queue?) — grace ${QUEUE_GRACE_MIN}min, quota untouched"
+        ;; esac
+      if [ "$QMIN" -gt "$QUEUE_GRACE_MIN" ]; then
+        echo "::error::${FULL} never left QUEUE after ${QUEUE_GRACE_MIN}min — TPU capacity unavailable or request rejected. Inspect the kernel page; NO quota was consumed."
+        exit 1
+      fi
+      continue ;;
+    *running*|*processing*)
+      if [ "$SEEN_RUNNING" -eq 0 ]; then
+        SEEN_RUNNING=1
+        echo "::notice::session RUNNING after ${QMIN}min queued — session budget ${SESSION_MIN}min starts now"
+      fi
+      RMIN=$((RMIN + 1))
+      if [ "$RMIN" -gt "$SESSION_MIN" ]; then
+        echo "::error::${FULL} still RUNNING past the ${SESSION_MIN}min session cap (kill lag) — check the kernel page"
+        exit 1
+      fi
+      continue ;;
     *status_cmd_failed*|*not*found*|*error*|*fail*|*cancel*|*dead*)
       sleep 8   # let the final traceback flush into the log stream
       LOGS=""
@@ -133,7 +168,7 @@ done
 LOW=$(echo "$STATUS" | tr '[:upper:]' '[:lower:]')
 case "$LOW" in
   *complete*|*success*) ;;
-  *) echo "::error::${FULL} still '${STATUS}' after session timeout"; exit 1 ;;
+  *) echo "::error::${FULL} still '${STATUS}' after queue-grace + session window"; exit 1 ;;
 esac
 
 # ---- success: pull metrics line out of the kernel logs -------------------- #
