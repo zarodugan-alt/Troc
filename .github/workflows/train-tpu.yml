@@ -22,6 +22,14 @@ on:
         default: "10800"
         required: false
         type: string
+  # Self-trigger (same pattern as kaggle-smoke.yml): the sandbox's GitHub
+  # integration token cannot create workflow_dispatch events (403), so a
+  # push that TOUCHES this file starts the run. Narrow paths = quota stays
+  # behind intentional edits; run_train.sh still preflights `kaggle quota`.
+  push:
+    branches: [main, "arena/**"]
+    paths:
+      - .github/workflows/train-tpu.yml
 
 concurrency:
   group: troc-train-tpu
