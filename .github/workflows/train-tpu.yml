@@ -30,6 +30,7 @@ on:
     branches: [main, "arena/**"]
     paths:
       - .github/workflows/train-tpu.yml
+      - scripts/run_train.sh   # dispatch-script fixes must be able to (re)launch
 
 concurrency:
   group: troc-train-tpu
