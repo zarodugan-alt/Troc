@@ -96,7 +96,10 @@ class Muon(nn.Module):
             g = p.grad
             if g is None:
                 continue
-            m = self.mom[p]
+            m = self.mom.get(p)
+            if m is None or m.device != p.device:
+                m = torch.zeros_like(p)
+                self.mom[p] = m
             m.mul_(self.momentum).add_(g)
             g_hat = m.clone()
             if p.dim() >= 2 and min(p.shape) > 4:
@@ -119,10 +122,12 @@ def _synthetic_batch(cfg, b=8, t=256, seed=0):
 def run(name: str, make_opt, cfg) -> dict:
     torch.manual_seed(0)
     model = TROCTiny(cfg)
-    opt = make_opt(model.parameters())
     x, y = _synthetic_batch(cfg)
     if torch.cuda.is_available():
         model, x, y = model.cuda(), x.cuda(), y.cuda()
+    # build the optimizer AFTER the device move: Muon pre-allocates momentum
+    # buffers with zeros_like(p) and they must live on the same device
+    opt = make_opt(model.parameters())
 
     for _ in range(3):  # warmup
         loss = model(x, targets=y)["loss"]
