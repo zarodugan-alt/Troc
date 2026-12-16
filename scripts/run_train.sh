@@ -4,6 +4,15 @@
 #
 # usage: run_train.sh <session-seconds>
 #
+# Session-preserving logic (why this exists):
+#   * A push while the kernel is RUNNING would kill the live session and waste
+#     GPU quota — so if a session is already alive we WATCH it instead.
+#   * GitHub jobs cap out long before Kaggle sessions do; when our poll budget
+#     ends while training continues, we report progress (last heartbeats) and
+#     exit 0 — checkpoints persist in /kaggle/working, so the next run resumes.
+#   * Annotations are emitted as ONE compact line each: GitHub silently caps
+#     per-step annotations and multi-line dumps were getting swallowed.
+#
 # Why no output fetch: checkpoints (GBs) stay in /kaggle/working — Kaggle
 # persists that per-kernel, so a re-run RESUMES from the newest checkpoint
 # (that is the kill-test story). Small metrics come back via kernel logs →
@@ -30,72 +39,113 @@ pathlib.Path(d, "kernel-metadata.json").write_text(json.dumps(meta, indent=2))
 print(f"metadata id → {full}; dataset → {corpus}")
 PY
 
-# ---- push (this also STARTS the run) ------------------------------------- #
-echo "Pushing ${FULL} (T4, session ${SESSION_S}s)…"
+# ---- fetch logs (retry: stream lags right at session end) ----------------- #
+fetch_logs() {
+  local out=""
+  for attempt in 1 2 3 4 5; do
+    out=$(kaggle kernels logs "$FULL" 2>&1 | tail -400 || true)
+    [ -n "$out" ] && { echo "$out"; return 0; }
+    echo "  logs empty (attempt ${attempt}) — retrying in 12s…" >&2
+    sleep 12
+  done
+  echo "$out"
+}
+
+# ---- compact single-line annotation from log text ------------------------- #
+emit_progress() {  # $1 = log text, $2 = notice|error, $3 = prefix
+  local lines
+  lines=$( { echo "$1" | grep -E "step=[0-9]+ loss=" | tail -6
+             echo "--- errors ---"
+             echo "$1" | grep -iE "error|exception|out of memory|killed|assert|refus" | tail -6
+           } | tr '\n' '|' )
+  echo "::$2::$3 $(echo "$lines" | cut -c1-3500)"
+}
+
+# ---- decide: push a new session, or watch the live one -------------------- #
 set +e
-PUSH_OUT=$(kaggle kernels push -p "$DIR" --accelerator NvidiaTeslaT4 -t "$SESSION_S" 2>&1)
-PUSH_CODE=$?
+PRE_STATUS=$(kaggle kernels status "$FULL" 2>&1)
+PRE_CODE=$?
 set -e
-echo "$PUSH_OUT"
-echo "::notice::push exit=${PUSH_CODE} → $(echo "$PUSH_OUT" | tr '\n' '|' | cut -c1-500)"
-if [ "$PUSH_CODE" -ne 0 ]; then
-  echo "::error::kaggle kernels push failed for ${FULL}: $(echo "$PUSH_OUT" | head -5 | tr '\n' '|')"
-  exit "$PUSH_CODE"
-fi
-LIST_OUT=$(kaggle kernels list --mine --page-size 5 2>&1 || true)
-echo "::notice::my kernels after push → $(echo "$LIST_OUT" | tr '\n' '|' | cut -c1-400)"
-if echo "$PUSH_OUT" | grep -qi "quota"; then
-  echo "::error::Quota exhausted → WAITING_RESET (weekly reset ~Sat 00:00 UTC)"
-  exit 3
+PRE_LOW=$(echo "$PRE_STATUS" | tr '[:upper:]' '[:lower:]')
+echo "pre-push status: ${PRE_STATUS}"
+
+if [ "$PRE_CODE" -eq 0 ] && echo "$PRE_LOW" | grep -qE "running|queued"; then
+  echo "::notice::kernel already alive (${PRE_STATUS}) — watching WITHOUT push so the live session isn't killed"
+else
+  echo "Pushing ${FULL} (T4, session ${SESSION_S}s)…"
+  set +e
+  PUSH_OUT=$(kaggle kernels push -p "$DIR" --accelerator NvidiaTeslaT4 -t "$SESSION_S" 2>&1)
+  PUSH_CODE=$?
+  set -e
+  echo "$PUSH_OUT"
+  echo "::notice::push exit=${PUSH_CODE} → $(echo "$PUSH_OUT" | tr '\n' '|' | cut -c1-500)"
+  if [ "$PUSH_CODE" -ne 0 ]; then
+    echo "::error::kaggle kernels push failed for ${FULL}: $(echo "$PUSH_OUT" | head -5 | tr '\n' '|' | cut -c1-1500)"
+    exit "$PUSH_CODE"
+  fi
+  if echo "$PUSH_OUT" | grep -qi "quota"; then
+    echo "::error::Quota exhausted → WAITING_RESET (weekly reset ~Sat 00:00 UTC)"
+    exit 3
+  fi
 fi
 
 # ---- poll status ---------------------------------------------------------- #
 # `kaggle kernels status` prints '<slug> has status "KernelWorkerStatus.X"'
 echo "Polling ${FULL}…"
-POLL_MAX=$(( (SESSION_S + 59) / 60 ))   # one poll per minute
+POLL_MAX=$(( (SESSION_S + 59) / 60 ))
+[ "$POLL_MAX" -gt 225 ] && POLL_MAX=225   # GitHub job budget (240 min) headroom
 STATUS=""
 for i in $(seq 1 "$POLL_MAX"); do
   sleep 60
-  # keep stderr: a 404/not-found must be visible, not silently "unknown"
   STATUS=$(kaggle kernels status "$FULL" 2>&1 || echo "STATUS_CMD_FAILED")
   LOW=$(echo "$STATUS" | tr '[:upper:]' '[:lower:]')
   echo "  [t+${i}min] ${STATUS}"
   case "$LOW" in
     *complete*|*success*) break ;;
-    *status_cmd_failed*|*not*found*|*error*|*fail*|*cancel*|*dead*)
-      sleep 8   # let the final traceback flush into the log stream
-      LOGS=""
-      for attempt in 1 2 3 4; do
-        LOGS=$(kaggle kernels logs "$FULL" 2>&1 | tail -300 || true)
-        [ -n "$LOGS" ] && break
-        echo "  logs empty (attempt ${attempt}) — retrying in 10s…"
-        sleep 10
-      done
+    *status_cmd_failed*|*not*found*)
+      sleep 8
+      LOGS=$(fetch_logs)
       if [ -z "$LOGS" ]; then
-        echo "::warning::logs unavailable (likely a session-limit kill). Checkpoints persist in /kaggle/working — rerun this workflow to RESUME training."
+        echo "::error::status command failed AND logs unavailable → ${STATUS}"
         exit 1
       fi
+      emit_progress "$LOGS" error "status lost (${STATUS}) →"
+      { echo "### ❌ status lost"; echo '```'; echo "$LOGS"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      exit 1 ;;
+    *error*|*fail*|*cancel*|*dead*)
+      sleep 10   # let the final traceback flush into the log stream
+      LOGS=$(fetch_logs)
       {
         echo "### ❌ training kernel failed: ${FULL}"
-        echo '```'
-        echo "$LOGS"
-        echo '```'
+        echo '```'; echo "$LOGS"; echo '```'
       } >> "$GITHUB_STEP_SUMMARY"
-      echo "::error::train kernel ${FULL} failed — exception lines:"
-      echo "$LOGS" | grep -iE 'error|exception|memory|killed|assert' \
-        | grep -v 'train-log' | tail -8 | sed 's/^/::error::kernel-err: /'
-      echo "$LOGS" | tail -12 | sed 's/^/::error::train-log: /'
+      if [ -z "$LOGS" ]; then
+        echo "::error::train kernel ${FULL} failed — logs unavailable (likely session-limit kill). Checkpoints persist in /kaggle/working — rerun to RESUME."
+        exit 1
+      fi
+      emit_progress "$LOGS" error "train kernel ${FULL} failed →"
       exit 1 ;;
   esac
 done
+
 LOW=$(echo "$STATUS" | tr '[:upper:]' '[:lower:]')
 case "$LOW" in
   *complete*|*success*) ;;
-  *) echo "::error::${FULL} still '${STATUS}' after session timeout"; exit 1 ;;
+  *)
+    # poll budget exhausted while the kernel is still training — report
+    # progress and bow out politely (resume is automatic on the next run).
+    LOGS=$(fetch_logs)
+    {
+      echo "### ⏳ still training: ${FULL}"
+      echo '```'; echo "$LOGS" | tail -80; echo '```'
+    } >> "$GITHUB_STEP_SUMMARY"
+    emit_progress "$LOGS" notice "still training after ${POLL_MAX}min (${STATUS}) →"
+    echo "::notice::re-run 'Train TROC-S' to continue monitoring — checkpoints persist in /kaggle/working and the next push resumes automatically."
+    exit 0 ;;
 esac
 
 # ---- success: pull metrics line out of the kernel logs -------------------- #
-LOGS=$(kaggle kernels logs "$FULL" 2>&1 || true)
+LOGS=$(fetch_logs)
 METRIC_LINE=$(echo "$LOGS" | grep "TRAIN_METRICS_JSON:" | tail -1 | cut -d: -f2-)
 if [ -n "$METRIC_LINE" ]; then
   echo "::notice::train metrics → ${METRIC_LINE}"
