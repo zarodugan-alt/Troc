@@ -37,12 +37,28 @@ class RMSNorm(nn.Module):
         return (x.float() * torch.rsqrt(var + self.eps)).type_as(x) * self.weight
 
 
-def build_rope(head_dim: int, fraction: float, theta: float, seq: int, device, dtype):
-    """Precompute cos/sin for the first `fraction * head_dim` dims."""
+def build_rope(head_dim: int, fraction: float, theta: float, seq: int, device, dtype,
+               scaling: str = "none", scale: float = 1.0):
+    """Precompute cos/sin for the first `fraction * head_dim` dims.
+
+    `scaling="yarn"` with `scale > 1` applies NTK-by-parts interpolation
+    (YaRN): low frequencies (long wavelengths) are divided by `scale` so the
+    position range extends by `scale`, mid frequencies blend smoothly, high
+    frequencies are untouched — continuous at both band edges. `scale=1`
+    is exactly the `none` path (asserted by tests).
+    """
     rot_dim = int(head_dim * fraction)
     if rot_dim % 2:
         rot_dim -= 1
     inv = 1.0 / (theta ** (torch.arange(0, rot_dim, 2, device=device).float() / rot_dim))
+    if scaling == "yarn" and scale > 1.0:
+        # u = dim / wavelength; bands: u <= 1/beta_fast (long λ, scale it),
+        # u >= 1/beta_slow = 1 (short λ, keep), smooth blend in between.
+        beta_fast, beta_slow = 32.0, 1.0
+        u = inv * rot_dim / (2.0 * math.pi)
+        lo, hi = 1.0 / beta_fast, 1.0 / beta_slow
+        smooth = ((u - lo) / (hi - lo)).clamp(0.0, 1.0)
+        inv = smooth * inv + (1.0 - smooth) * inv / scale
     t = torch.arange(seq, device=device).float()
     freqs = torch.outer(t, inv)                      # (seq, rot_dim/2)
     return torch.cos(freqs), torch.sin(freqs), rot_dim
@@ -79,10 +95,17 @@ class Attention(nn.Module):
         self.q_norm = RMSNorm(D) if cfg.qk_norm else nn.Identity()
         self.k_norm = RMSNorm(D) if cfg.qk_norm else nn.Identity()
         self.drop = nn.Dropout(cfg.dropout)
+        # YaRN attention-temperature correction (§3): neutral at scale=1
+        self._mscale = 1.0
+        if cfg.rope_scaling == "yarn" and cfg.rope_scale > 1.0:
+            self._mscale = math.sqrt(1.0 + 0.1 * math.log(cfg.rope_scale))
         # zero-init output projection: residual stream starts as identity-ish
         nn.init.zeros_(self.o.weight)
 
-    def forward(self, x: torch.Tensor, window: int, cos, sin, rot_dim: int) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, window: int, cos, sin, rot_dim: int,
+                cache=None) -> torch.Tensor:
+        """cache=None → full pass (training/prefill); an AttnCache (backbone)
+        → append current K/V and score against the cached window (decode)."""
         B, T, _ = x.shape
         q = self.q(x).view(B, T, self.H, self.D).transpose(1, 2)
         k = self.k(x).view(B, T, self.KV, self.D).transpose(1, 2)
@@ -94,12 +117,17 @@ class Attention(nn.Module):
             q = apply_rope(q, cos, sin, rot_dim)
             k = apply_rope(k, cos, sin, rot_dim)
 
+        if cache is not None:
+            return self.o(self._score_cached(x, q, k, v, window, cache))
+
         if self.KV != self.H:                       # GQA: repeat kv heads
             rep = self.H // self.KV
             k = k.repeat_interleave(rep, dim=1)
             v = v.repeat_interleave(rep, dim=1)
 
         scores = torch.matmul(q, k.transpose(-2, -1)) / math.sqrt(self.D)
+        if self._mscale != 1.0:
+            scores = scores * self._mscale
 
         # causal + optional sliding window mask
         idx = torch.arange(T, device=x.device)
@@ -118,6 +146,38 @@ class Attention(nn.Module):
         out = torch.matmul(attn, v)                 # (B, H, T, D)
         out = out.transpose(1, 2).contiguous().view(B, T, self.H * self.D)
         return self.o(out)
+
+    def _score_cached(self, x, q, k, v, window, cache):
+        """Decode path: append (KV-head, RoPE'd) K/V, score the new queries
+        against the stored window with an explicit position-distance mask."""
+        B, T, _ = x.shape
+        n0 = cache.n                                # absolute position of x[:, 0]
+        cache.append(k, v)                          # may trim to window+1
+        n = cache.n
+        K, V = cache.k, cache.v                     # (B, KV, N, D)
+        N = K.shape[2]
+        if self.KV != self.H:
+            rep = self.H // self.KV
+            K = K.repeat_interleave(rep, dim=1)
+            V = V.repeat_interleave(rep, dim=1)
+
+        scores = torch.matmul(q, K.transpose(-2, -1)) / math.sqrt(self.D)
+        if self._mscale != 1.0:
+            scores = scores * self._mscale
+        cur = n0 + torch.arange(T, device=x.device)
+        stored = torch.arange(n - N, n, device=x.device)
+        dist = cur[:, None] - stored[None, :]
+        mask = dist >= 0
+        if window > 0:
+            mask = mask & (dist <= window)
+        scores = scores.masked_fill(~mask[None, None, :, :], float("-inf"))
+        if self.cfg.logit_softcap > 0:
+            cap = self.cfg.logit_softcap
+            scores = cap * torch.tanh(scores / cap)
+        attn = F.softmax(scores.float(), dim=-1).to(V.dtype)
+        attn = self.drop(attn)
+        out = torch.matmul(attn, V)
+        return out.transpose(1, 2).contiguous().view(B, T, self.H * self.D)
 
 
 # --------------------------------------------------------------------------- #
@@ -225,6 +285,11 @@ class TROCTiny(nn.Module):
         self.final_norm = RMSNorm(cfg.d_model, cfg.norm_eps)
         self.lm_head = nn.Linear(cfg.d_model, cfg.vocab_size, bias=False)  # untied
         self.drop = nn.Dropout(cfg.dropout)
+        # gradient checkpointing (Phase 2): recompute blocks in backward to
+        # fit TROC-S on a single 16GB T4. NOTE: safe for dense configs; MoE
+        # training needs the router z-loss exposed outside the checkpointed
+        # region (handled when MoE training goes live).
+        self.grad_checkpoint = False
         self.apply(self._init)
 
     @staticmethod
@@ -248,7 +313,13 @@ class TROCTiny(nn.Module):
             T, input_ids.device, x.dtype,
         )
         for blk in self.blocks:
-            x = blk(x, cos, sin, rot_dim, cond)
+            if self.grad_checkpoint and self.training:
+                from torch.utils.checkpoint import checkpoint
+
+                x = checkpoint(blk, x, cos, sin, rot_dim, cond,
+                               use_reentrant=False)
+            else:
+                x = blk(x, cos, sin, rot_dim, cond)
         x = self.final_norm(x)
         logits = self.lm_head(x)                # (B, T, V)
 
@@ -282,6 +353,35 @@ class TROCTiny(nn.Module):
         for blk in self.blocks:
             if isinstance(blk.ffn, MoEFFN):
                 blk.ffn.cond_proj.weight.requires_grad_(enabled)
+
+
+def troc_s_config(vocab_size: int | None = None, **overrides) -> ModelConfig:
+    """TROC-S dense baseline — Phase 2 first real model (ARCH §4 tiers).
+
+    ~293M params at vocab≈32k+RESERVED: 18 layers × (4·d² + 3·d·d_ff) with
+    5:1 local:global (global_every=6 → globals at idx 5, 11, 17), GQA 16/4,
+    head_dim 64, sliding window 1024, soft-cap 20. Sized to train on a
+    single T4 (16 GB) at SEQ=2049-ish batches with bf16 autocast.
+    """
+    base = dict(
+        name="troc-s",
+        d_model=1024,
+        n_layers=18,
+        n_heads=16,
+        n_kv_heads=4,
+        head_dim=64,
+        d_ff=2730,
+        window=1024,
+        global_every=6,
+        rope_fraction=0.5,
+        vocab_size=vocab_size if vocab_size is not None else RESERVED + 32000,
+        cond_dim=64,
+        logit_softcap=20.0,
+    )
+    base.update(overrides)
+    cfg = ModelConfig(**base)
+    cfg.validate()
+    return cfg
 
 
 def tiny_config(**overrides) -> ModelConfig:

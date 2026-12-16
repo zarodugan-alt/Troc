@@ -1,0 +1,171 @@
+name: Data Fetch (Phase 1)
+
+# Pulls license-safe sources (registry-enforced), cleans/dedups/packs them
+# into corpus v1 (SentencePiece + binary shards + license manifest), then
+# publishes/updates the versioned Kaggle Dataset `troc-corpus-v1` that the
+# training kernel attaches. Network-enabled; no GPU quota consumed.
+
+on:
+  workflow_dispatch:
+  push:
+    # arena/** lets the run be verified on the branch BEFORE merging
+    branches: [main, "arena/**"]
+    paths:
+      - .github/workflows/data-fetch.yml
+      - scripts/fetch_data.py
+      - scripts/build_corpus.py
+      - troc/data/**
+
+jobs:
+  corpus:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install tooling
+        run: pip install requests sentencepiece numpy kaggle six
+
+      - name: Fetch raw sources
+        run: |
+          python scripts/fetch_data.py \
+            --sources gutenberg,wikipedia \
+            --out data/raw \
+            --langs en,fr,de,es,hi,ne \
+            --max-books 2500 \
+            --wiki-pages ne:4000,hi:6000,en:12000
+          echo "raw files: $(find data/raw -name '*.txt' | wc -l)"
+
+      - name: Build corpus (clean → dedup → tokenizer → fertility → pack)
+        run: |
+          python scripts/build_corpus.py \
+            --raw data/raw --out data/corpus \
+            --vocab 32000 --shard-tokens 1048576
+
+      - name: Report corpus stats
+        run: |
+          python3 - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import json, pathlib
+          s = json.loads(pathlib.Path("data/corpus/corpus_summary.json").read_text())
+          print("## Corpus v1 build")
+          print("```json")
+          print(json.dumps(s, indent=2, ensure_ascii=False))
+          print("```")
+          PY
+          TOKENS=$(python3 -c "import json;print(json.load(open('data/corpus/corpus_summary.json'))['corpus']['total_tokens'])")
+          DOCS=$(python3 -c "import json;print(json.load(open('data/corpus/corpus_summary.json'))['kept_docs'])")
+          FERT=$(python3 -c "import json;print(json.load(open('data/corpus/corpus_summary.json'))['fertility_gate_ok'])")
+          echo "::notice::corpus built: ${TOKENS} tokens, ${DOCS} docs, fertility_gate=${FERT}"
+          if [ "$FERT" != "True" ]; then
+            echo "::warning::fertility gate FAILED — corpus uploaded but needs teacher review"
+          fi
+
+      - name: Prepare Kaggle credentials (token file + kaggle.json)
+        env:
+          RAW_USERNAME: ${{ secrets.KAGGLE_USERNAME }}
+          RAW_KEY: ${{ secrets.KAGGLE_KEY }}
+          RAW_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+        run: |
+          python3 - <<'PY'
+          import json, os, pathlib
+          user = (os.environ.get("RAW_USERNAME") or "").strip().strip('"').strip("'")
+          key = (os.environ.get("RAW_KEY") or "").strip().strip('"').strip("'")
+          token = (os.environ.get("RAW_TOKEN") or "").strip()
+          if key.startswith("{") or key.startswith("["):
+              try:
+                  data = json.loads(key)
+                  user = (data.get("username") or user).strip()
+                  key = (data.get("key") or key).strip()
+                  print("healed: parsed kaggle.json from KAGGLE_KEY")
+              except Exception as e:
+                  print(f"warning: KAGGLE_KEY looks like JSON but failed to parse: {e}")
+          kdir = pathlib.Path.home() / ".kaggle"
+          kdir.mkdir(mode=0o700, exist_ok=True)
+          written = []
+          if token or key.upper().startswith("KGAT"):
+              t = token or key
+              p = kdir / "access_token"
+              p.write_text(t)
+              p.chmod(0o600)
+              written.append("access_token")
+          if user and key:
+              p = kdir / "kaggle.json"
+              p.write_text(json.dumps({"username": user, "key": key}))
+              p.chmod(0o600)
+              written.append("kaggle.json")
+          if not written:
+              print("::error::no usable credentials after normalization")
+              raise SystemExit(1)
+          if user and key:
+              with open(os.environ["GITHUB_ENV"], "a") as f:
+                  f.write(f"KAGGLE_USERNAME={user}\n")
+                  f.write(f"KAGGLE_KEY={key}\n")
+          print(f"::notice::credential files written: {', '.join(written)}")
+          PY
+
+      - name: Verify credentials and drop broken access_token
+        run: |
+          set +e
+          if kaggle kernels list --mine --page-size 1 >/dev/null 2>&1; then
+            echo "::notice::auth verified as-is"
+            exit 0
+          fi
+          if [ -f ~/.kaggle/access_token ]; then
+            mv ~/.kaggle/access_token /tmp/at.bak
+            if kaggle kernels list --mine --page-size 1 >/dev/null 2>&1; then
+              rm -f /tmp/at.bak
+              echo "::notice::auth verified after removing invalid access_token (delete the KAGGLE_API_TOKEN secret)"
+              exit 0
+            fi
+            mv /tmp/at.bak ~/.kaggle/access_token
+          fi
+          echo "::error::Kaggle auth failed with stored credentials"
+          exit 1
+
+      - name: Publish Kaggle Dataset troc-corpus-v1
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os, pathlib
+          user = os.environ["KAGGLE_USERNAME"]
+          meta = {
+              "id": f"{user}/troc-corpus-v1",
+              "title": "TROC Corpus v1",
+              "subtitle": "Packed multilingual book and wiki tokens for TROC training",
+              "description": (
+                  "License-safe corpus built by the TROC pipeline: Gutenberg + "
+                  "Wikipedia (cleaned, MinHash-deduped, quality-filtered), "
+                  "SentencePiece-tokenized and packed into uint16 binary shards. "
+                  "See license_manifest.jsonl for per-document provenance."
+              ),
+              "licenses": [{"name": "CC-BY-SA-4.0"}],
+              "keywords": ["troc", "corpus", "pretraining"],
+          }
+          pathlib.Path("data/corpus/dataset-metadata.json").write_text(
+              json.dumps(meta, indent=2))
+          print("metadata →", meta["id"])
+          PY
+          REF="$KAGGLE_USERNAME/troc-corpus-v1"
+          if kaggle datasets status "$REF" >/dev/null 2>&1; then
+            echo "dataset exists → new version"
+            kaggle datasets version -p data/corpus -t -r zip \
+              -m "corpus v1 rebuild $(date -u +%Y-%m-%dT%H:%MZ)"
+          else
+            echo "dataset missing → create"
+            kaggle datasets create -p data/corpus -t -r zip
+          fi
+          echo "::notice::published $REF"
+
+      - name: Upload reports artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: corpus-reports
+          path: |
+            data/corpus/corpus_summary.json
+            data/corpus/reports/**
+            data/corpus/pack_manifest.json
+            data/corpus/license_manifest.jsonl
+          if-no-files-found: warn

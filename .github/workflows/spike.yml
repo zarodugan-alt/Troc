@@ -7,16 +7,9 @@ name: Kaggle Spikes
 # agent sandbox, so the summary is the diagnosis channel).
 
 on:
+  # Dispatch-only by design: pushes must never auto-burn spike quota
+  # (bundle_spike.py / kernels/spike/** edits used to trigger this).
   workflow_dispatch:
-  push:
-    # arena/** lets the run be verified on the branch BEFORE merging
-    branches: [main, "arena/**"]
-    paths:
-      - .github/workflows/spike.yml
-      - scripts/run_spike.sh
-      - scripts/bundle_spike.py
-      - kernels/spike/**
-      - troc/**
 
 concurrency:
   group: kaggle-spike

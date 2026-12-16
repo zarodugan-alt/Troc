@@ -74,3 +74,37 @@ def is_junk(text: str, min_score: float = 0.45, min_chars: int = 400) -> bool:
     if len(text) < min_chars:
         return True
     return quality_score(text) < min_score
+
+
+# --- wikitext (Wikipedia dumps arrive as raw markup) ----------------------- #
+_WIKI_REF = re.compile(r"<ref[^>]*>.*?</ref>", re.DOTALL | re.IGNORECASE)
+_WIKI_REF_SELF = re.compile(r"<ref[^>]*/>", re.IGNORECASE)
+_WIKI_FILE = re.compile(r"\[\[(?:File|Image|फ़ाइल|छवि):[^\]]*\]\]", re.IGNORECASE)
+_WIKI_URL = re.compile(r"\[\[(?:https?|mailto):[^\]]*\]\]")
+_WIKI_TEMPLATE = re.compile(r"\{\{[^{}]{0,400}\}\}", re.DOTALL)
+_WIKI_LINK = re.compile(r"\[\[(?:[^\]|]*\|)?([^\]|]+)\]\]")
+_WIKI_HEAD = re.compile(r"^={2,6}\s*([^=]+?)\s*=+\s*$", re.MULTILINE)
+_WIKI_BOLD_ITALIC = re.compile(r"'{2,5}")
+_WIKI_HTML_TAG = re.compile(r"</?[a-zA-Z][^>]*>")
+
+
+def strip_wikitext(text: str) -> str:
+    """Best-effort wikitext → plain text (deterministic, lossy by design).
+
+    Removes refs/files/templates/HTML tags, unwraps links and headings.
+    Nested templates are unwrapped by a bounded number of passes.
+    """
+    text = _WIKI_REF.sub("", text)
+    text = _WIKI_REF_SELF.sub("", text)
+    text = _WIKI_FILE.sub("", text)
+    text = _WIKI_URL.sub("", text)
+    for _ in range(4):
+        new = _WIKI_TEMPLATE.sub("", text)
+        if new == text:
+            break
+        text = new
+    text = _WIKI_LINK.sub(r"\1", text)
+    text = _WIKI_HEAD.sub(r"\1", text)
+    text = _WIKI_BOLD_ITALIC.sub("", text)
+    text = _WIKI_HTML_TAG.sub("", text)
+    return text
