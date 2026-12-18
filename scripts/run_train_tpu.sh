@@ -31,7 +31,7 @@ push_successor() {              # $1 = workflow file, $2 = reason
   local wf="$1" reason="$2" ts
   # sync to the branch tip FIRST (inherit fixes pushed while waiting; a
   # non-fast-forward successor push would otherwise kill the chain)
-  git fetch -q origin "$GITHUB_REF_NAME"
+  git fetch -q origin "+refs/heads/$GITHUB_REF_NAME:refs/remotes/origin/$GITHUB_REF_NAME"
   git reset --hard -q "origin/$GITHUB_REF_NAME"
   ts=$(date -u +%FT%TZ)
   git config user.name "troc-auto-continue"

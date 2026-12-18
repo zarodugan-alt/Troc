@@ -52,7 +52,7 @@ push_successor() {              # $1 = workflow file, $2 = reason
   # sync to the branch tip FIRST: fixes may have been pushed while this run
   # slept/waited — successors must inherit them, and pushing a commit whose
   # parent is no longer the tip would be rejected (killing the chain).
-  git fetch -q origin "$GITHUB_REF_NAME"
+  git fetch -q origin "+refs/heads/$GITHUB_REF_NAME:refs/remotes/origin/$GITHUB_REF_NAME"
   git reset --hard -q "origin/$GITHUB_REF_NAME"
   ts=$(date -u +%FT%TZ)
   git config user.name "troc-auto-continue"
