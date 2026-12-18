@@ -60,12 +60,14 @@ jobs:
       TROC_CKPT: ${{ vars.TROC_CKPT || '1' }}
       TROC_CKPT_EVERY: ${{ vars.TROC_CKPT_EVERY || '250' }}
       TROC_AMP: ${{ vars.TROC_AMP || 'bf16' }}
-      # One-shot queue reset for the troc1-tpu-001 request wedged in QUEUE
-      # ~30h (2026-12-16→18, quota untouched). History: 50216001069 carried
-      # the first '1' but was auto-cancelled PENDING (GitHub cancels pending
-      # concurrency jobs on newer arrivals); 50226311619 re-armed it and is
-      # RUNNING the delete→fresh-push. Now '0' again — wait-mode is the
-      # steady state; re-arm manually only for a proven-wedged request.
+      # TROC_SLOT_RESET: '0' = wait-mode (steady state). Reset history —
+      # the ~30h "wedged" queue was actually Kaggle TPU capacity absence:
+      # run 50226311619 (armed '1') deleted the stale request, pushed a
+      # FRESH kernel (version 1), and the fresh request ALSO sat QUEUED for
+      # the full 120min grace (quota untouched, 0/20h, resets 12-19T00:00Z).
+      # Re-arm '1' only to clear a proven-stale never-run request; GitHub
+      # auto-cancels PENDING concurrency runs on newer arrivals, so don't
+      # push TPU-path changes while a reset run is pending.
       TROC_SLOT_RESET: ${{ vars.TROC_SLOT_RESET || '0' }}
     steps:
       - uses: actions/checkout@v4
