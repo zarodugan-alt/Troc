@@ -32,6 +32,7 @@ CHUNKS = [
     "troc/checkpoint.py",
     "troc/model.py",
     "troc/backbone.py",   # after model.py — imports Attention/Block from it
+    "troc/export.py",     # edge export (session-end ONNX artifact)
 ]
 
 

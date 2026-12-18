@@ -721,6 +721,18 @@ def train_loop(backend: str, rank: int = 0) -> int:
     except Exception:
         print("GEN_FAILED: " + traceback.format_exc()[-400:], flush=True)
 
+    # phone artifact: ONNX float + int8 from the just-trained weights
+    # (run_train*.sh surfaces EDGE_JSON / EDGE_FAILED as annotations)
+    try:
+        if os.environ.get("TROC_EXPORT_ONNX", "1") != "0":
+            from troc.export import export_edge
+            _estats = export_edge(model, cfg, WORK / "edge", seq=SEQ,
+                                  batch=1, int8=True, check=True)
+            print("EDGE_JSON:" + json.dumps(_estats, separators=(",", ":")),
+                  flush=True)
+    except Exception:
+        print("EDGE_FAILED: " + traceback.format_exc()[-400:], flush=True)
+
     from troc.checkpoint import atomic_write_json
 
     atomic_write_json(METRICS_FILE, metrics)

@@ -221,10 +221,18 @@ fi
 if [ -n "$RESUME_LINE" ]; then
   echo "::notice::resume/restore → ${RESUME_LINE}"
 fi
+EDGE_LINE=$(echo "$LOGS" | grep "EDGE_JSON:" | tail -1 | cut -d: -f2- || true)
+EDGE_STATUS=$(echo "$LOGS" | grep "EDGE_FAILED:" | tail -1 | cut -d: -f2- || true)
+if [ -n "$EDGE_LINE" ]; then
+  echo "::notice::edge export → ${EDGE_LINE}"
+elif [ -n "$EDGE_STATUS" ]; then
+  echo "::notice::edge export failed → ${EDGE_STATUS}"
+fi
 HB=$(echo "$LOGS" | grep -E "step=[0-9]+ loss=" | tail -3 || true)
 { echo "### ✅ ${FULL}"; echo '```'; echo "$HB"
   [ -n "$GEN_LINE" ] && { echo; echo "generated:"; echo "$GEN_LINE"; }
   [ -n "$GEN_STATUS" ] && { echo; echo "generation status: $GEN_STATUS"; }
   [ -n "$RESUME_LINE" ] && { echo; echo "resume: $RESUME_LINE"; }
+  [ -n "$EDGE_LINE" ] && { echo; echo "edge: $EDGE_LINE"; }
   echo '```'; } >> "$GITHUB_STEP_SUMMARY"
 echo "Training run complete."
