@@ -786,6 +786,11 @@ def _restore_prior_output() -> None:
             capture_output=True, text=True, timeout=1500)
         tail = ((r.stdout or "") + (r.stderr or ""))[-300:].replace("\n", " ")
         print(f"[restore] pull rc={r.returncode} … {tail}", flush=True)
+        # one inventory line: did checkpoints/ (or root ckpt files) arrive?
+        top = sorted(p.name for p in WORK.iterdir())[:40]
+        print(f"[restore] working now: {top} · ckpt_root="
+              f"{CKPT_ROOT.is_dir()} {sorted(p.name for p in CKPT_ROOT.iterdir())[:6] if CKPT_ROOT.is_dir() else []}",
+              flush=True)
     except Exception as exc:
         print(f"[restore] pull failed ({exc}) — starting fresh", flush=True)
 
