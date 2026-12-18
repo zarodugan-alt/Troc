@@ -60,6 +60,11 @@ jobs:
       TROC_CKPT: ${{ vars.TROC_CKPT || '1' }}
       TROC_CKPT_EVERY: ${{ vars.TROC_CKPT_EVERY || '250' }}
       TROC_AMP: ${{ vars.TROC_AMP || 'bf16' }}
+      # One-shot queue reset: the troc1-tpu-001 request wedged in QUEUE for
+      # ~30h (2026-12-16→18, quota untouched) — delete+fresh-push ONCE to
+      # distinguish wedged-request from capacity. FLIP BACK TO '0' after the
+      # fresh request's fate is observed (wait-mode is the steady state).
+      TROC_SLOT_RESET: ${{ vars.TROC_SLOT_RESET || '1' }}
     steps:
       - uses: actions/checkout@v4
 

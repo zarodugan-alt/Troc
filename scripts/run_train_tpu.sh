@@ -100,13 +100,15 @@ if echo "$PRE" | grep -qi "queued"; then
     FILES=$(kt 60 kaggle kernels files "$FULL" 2>&1 || true)
     echo "[slot-reset] files: $(echo "$FILES" | tr '\n' '|' | cut -c1-300)"
     if echo "$FILES" | grep -qE "state\.pt|meta\.json|ckpt-"; then
-      echo "::error::TROC_SLOT_RESET=1 but ${FULL} has checkpoint files — refusing delete (would destroy resume state)."
-      exit 1
+      # resume state exists → NEVER delete; waiting is always safe
+      SKIP_PUSH=1
+      echo "::notice::${FULL} queued WITH checkpoints — waiting WITHOUT push (delete would destroy resume state)"
+    else
+      echo "::notice::TROC_SLOT_RESET=1 — deleting never-run ${FULL} to release the stale queue"
+      kt 60 kaggle kernels delete "$FULL" -y \
+        || { echo "::error::kernels delete failed"; exit 1; }
+      sleep 15
     fi
-    echo "::notice::TROC_SLOT_RESET=1 — deleting never-run ${FULL} to release the stale queue"
-    kt 60 kaggle kernels delete "$FULL" -y \
-      || { echo "::error::kernels delete failed"; exit 1; }
-    sleep 15
   else
     SKIP_PUSH=1
     echo "::notice::${FULL} already QUEUED (in-flight request) — waiting WITHOUT push; queue clock runs in the poll below"
