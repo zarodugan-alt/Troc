@@ -104,8 +104,11 @@ def export_edge(
     batch: int = 1,
     int8: bool = True,
     check: bool = True,
-    opset: int = 17,
+    opset: int = 18,
 ) -> dict[str, Any]:
+    # opset 18: torch emits18 natively — asking for 17 triggers an ONNX
+    # version-conversion attempt that (a) fails on dynamic-axes ops and
+    # (b) doubles peak RAM (full proto string), which OOMs small boxes.
     """Export `model` → out_dir/{troc_edge.onnx, troc_edge.int8.onnx}.
 
     Returns a stats dict (printed by the trainer as EDGE_JSON). `check=True`
@@ -133,7 +136,9 @@ def export_edge(
 
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
-    wrapper = wrap(model)
+    # export from CPU: avoids GPU→CPU initializer copies mid-export (session
+    # end no longer needs the model on device — metrics/GEN already ran).
+    wrapper = wrap(model).to("cpu")
     vocab = cfg.vocab_size
     t0 = time.time()
 
@@ -150,15 +155,6 @@ def export_edge(
     )
     t_export = time.time() - t0
 
-    # dynamo may shard initializers into a .onnx.data sidecar — inline them so
-    # the float reference is ONE portable file (phone ships the int8 anyway).
-    sidecar = Path(str(float_path) + ".data")
-    if sidecar.exists():
-        import onnx
-        proto = onnx.load(str(float_path))          # reads external data
-        onnx.save_model(proto, str(float_path), save_as_external_data=False)
-        sidecar.unlink()
-
     stats: dict[str, Any] = {
         "seq": seq, "batch": batch, "vocab": vocab,
         "params": sum(p.numel() for p in model.parameters()),
@@ -167,6 +163,13 @@ def export_edge(
         "export_s": round(t_export, 1),
         "opset": opset,
     }
+    # dynamo shards big initializers into a .onnx.data sidecar — keep the
+    # PAIR (inlining re-serializes the whole proto and doubles peak RAM;
+    # the phone ships the self-contained int8 file anyway).
+    sidecar = Path(str(float_path) + ".data")
+    if sidecar.exists():
+        stats["files"].append(sidecar.name)
+        stats["bytes"][sidecar.name] = sidecar.stat().st_size
 
     if check:
         stats["max_diff"] = round(_parity(wrapper, float_path, seq, batch,

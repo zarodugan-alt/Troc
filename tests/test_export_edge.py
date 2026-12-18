@@ -16,7 +16,7 @@ def _skip_unless_exportable():
 
 def test_export_edge_float_and_int8(tmp_path):
     """Float graph is numerically identical (≤5e-3), int8 agrees (≤2.0),
-    single-file output (no .onnx.data sidecar), meta sidecar written."""
+    meta sidecar written; any .onnx.data sidecar is listed in stats."""
     _skip_unless_exportable()
     from troc.export import export_edge
     from troc.model import TROCTiny, tiny_config
@@ -30,7 +30,9 @@ def test_export_edge_float_and_int8(tmp_path):
     assert stats["int8_max_diff"] <= 2.0, stats
     for name in ("troc_edge.onnx", "troc_edge.int8.onnx", "edge_meta.json"):
         assert (tmp_path / name).is_file(), name
-    assert not (tmp_path / "troc_edge.onnx.data").exists(), "float file must be inlined"
+    sidecar = tmp_path / "troc_edge.onnx.data"
+    if sidecar.exists():
+        assert sidecar.name in stats["files"], stats["files"]
     meta = json.loads((tmp_path / "edge_meta.json").read_text())
     assert meta["config"]["vocab_size"] == 600
     assert meta["stats"]["params"] == stats["params"]

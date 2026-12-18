@@ -27,7 +27,9 @@ def main() -> int:
     src = ap.add_mutually_exclusive_group(required=True)
     src.add_argument("--ckpt", type=Path, help="checkpoint dir (state.pt+config)")
     src.add_argument("--init", action="store_true",
-                     help="random-init tiny model (pipeline smoke test)")
+                     help="random-init model (pipeline smoke test)")
+    ap.add_argument("--arch", choices=("tiny", "troc_s"), default="tiny",
+                    help="architecture for --init (default: tiny)")
     ap.add_argument("--out", type=Path, default=Path("edge"))
     ap.add_argument("--seq", type=int, default=2048)
     ap.add_argument("--batch", type=int, default=1)
@@ -38,9 +40,12 @@ def main() -> int:
     from troc.export import export_edge
 
     if args.init:
-        from troc.model import TROCTiny, tiny_config
+        from troc.model import TROCTiny, tiny_config, troc_s_config
 
-        cfg = tiny_config(vocab_size=600)
+        if args.arch == "troc_s":
+            cfg = troc_s_config(vocab_size=32768 + 256)
+        else:
+            cfg = tiny_config(vocab_size=600)
         cfg.validate()
         model = TROCTiny(cfg)
     else:

@@ -721,18 +721,6 @@ def train_loop(backend: str, rank: int = 0) -> int:
     except Exception:
         print("GEN_FAILED: " + traceback.format_exc()[-400:], flush=True)
 
-    # phone artifact: ONNX float + int8 from the just-trained weights
-    # (run_train*.sh surfaces EDGE_JSON / EDGE_FAILED as annotations)
-    try:
-        if os.environ.get("TROC_EXPORT_ONNX", "1") != "0":
-            from troc.export import export_edge
-            _estats = export_edge(model, cfg, WORK / "edge", seq=SEQ,
-                                  batch=1, int8=True, check=True)
-            print("EDGE_JSON:" + json.dumps(_estats, separators=(",", ":")),
-                  flush=True)
-    except Exception:
-        print("EDGE_FAILED: " + traceback.format_exc()[-400:], flush=True)
-
     from troc.checkpoint import atomic_write_json
 
     atomic_write_json(METRICS_FILE, metrics)
@@ -750,6 +738,20 @@ def train_loop(backend: str, rank: int = 0) -> int:
     write_state(st)
     print(f"[done] step={MAX_STEPS} loss={metrics['final_loss']} "
           f"tok/s={metrics['tokens_per_s']} wall={wall:.0f}s")
+
+    # phone artifact: ONNX float + int8 from the just-trained weights.
+    # LAST for a reason: metrics/heartbeat/state are already on disk, so a
+    # worst-case export OOM can never take the session's results with it.
+    # (run_train*.sh surfaces EDGE_JSON / EDGE_FAILED as annotations.)
+    try:
+        if os.environ.get("TROC_EXPORT_ONNX", "1") != "0":
+            from troc.export import export_edge
+            _estats = export_edge(model, cfg, WORK / "edge", seq=SEQ,
+                                  batch=1, int8=True, check=True)
+            print("EDGE_JSON:" + json.dumps(_estats, separators=(",", ":")),
+                  flush=True)
+    except Exception:
+        print("EDGE_FAILED: " + traceback.format_exc()[-400:], flush=True)
     return 0
 
 
