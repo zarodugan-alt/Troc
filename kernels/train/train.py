@@ -690,7 +690,17 @@ def train_loop(backend: str, rank: int = 0) -> int:
         if not tok_path.is_file():
             print("GEN_SKIP: no tokenizer.model under data_dir", flush=True)
         else:
-            import sentencepiece as spm
+            try:
+                import sentencepiece as spm
+            except ImportError:
+                # Kaggle images don't ship sentencepiece; internet is on for
+                # the kernel — install once, then retry (GEN must not be a
+                # silent no-op).
+                import subprocess as _sp
+                import sys as _sys
+                _sp.run([_sys.executable, "-m", "pip", "install", "-q",
+                        "sentencepiece"], check=False, timeout=300)
+                import sentencepiece as spm
 
             from troc.config import RESERVED as _RES
 

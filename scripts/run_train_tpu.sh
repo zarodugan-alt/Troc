@@ -243,11 +243,20 @@ else
   echo "::warning::kernel succeeded but produced no TRAIN_METRICS_JSON line"
 fi
 GEN_LINE=$(echo "$LOGS" | grep "GEN_JSON:" | tail -1 | cut -d: -f2- || true)
+GEN_STATUS=$(echo "$LOGS" | grep -E "GEN_SKIP:|GEN_FAILED:" | tail -1 | cut -d: -f2- || true)
+RESUME_LINE=$(echo "$LOGS" | grep -E "\[restore\]|\[resume\]|\[plan\]" | tail -3 | tr '\n' '|' || true)
 if [ -n "$GEN_LINE" ]; then
   echo "::notice::generated text → ${GEN_LINE}"
+elif [ -n "$GEN_STATUS" ]; then
+  echo "::notice::generation did not run → ${GEN_STATUS}"
+fi
+if [ -n "$RESUME_LINE" ]; then
+  echo "::notice::resume/restore → ${RESUME_LINE}"
 fi
 HB=$(echo "$LOGS" | grep -E "step=[0-9]+ loss=" | tail -3 || true)
 { echo "### ✅ ${FULL}"; echo '```'; echo "$HB"
   [ -n "$GEN_LINE" ] && { echo; echo "generated:"; echo "$GEN_LINE"; }
+  [ -n "$GEN_STATUS" ] && { echo; echo "generation status: $GEN_STATUS"; }
+  [ -n "$RESUME_LINE" ] && { echo; echo "resume: $RESUME_LINE"; }
   echo '```'; } >> "$GITHUB_STEP_SUMMARY"
 echo "Training run complete."
