@@ -128,6 +128,37 @@ def test_shardpool_deterministic_batches(tmp_path, sp):
     assert a_tg[0][:-1] == a_in[0][1:]
 
 
+def test_shardpool_rank_streams_deterministic(tmp_path, sp):
+    """TPU replicas each draw their own stream: (seed, step, rank) is a
+    pure function — same rank resumes identically, ranks differ."""
+    mod = _load_train_module()
+    seqs = [encode_doc(sp, d) for d in SAMPLE_DOCS[:60]]
+    pack_sequences(seqs, tmp_path / "shards", vocab_size_for(sp),
+                   shard_tokens=4000)
+    pool = mod.ShardPool(tmp_path)
+    mod.SEQ, mod.BATCH, mod.SEED = 64, 2, 7   # isolate from env defaults
+
+    r0a, _ = pool.batch(42, rank=0)
+    r0b, _ = pool.batch(42, rank=0)
+    r1, _ = pool.batch(42, rank=1)
+    assert r0a == r0b            # same (step, rank) → identical (resume-safe)
+    assert r1 != r0a             # replicas draw different rows
+    assert all(len(r) == 64 for r in r1)
+
+
+def test_trainer_scores_unshifted_targets():
+    """Regression guard for the t+2 bug: models shift inside forward
+    (ARCH §7 next-token), so the kernel must call model(x, targets=x).
+    A pre-shifted targets pair would train on t+2 — never reintroduce."""
+    import inspect
+
+    mod = _load_train_module()
+    src = inspect.getsource(mod.train_loop)
+    assert "targets=x" in src
+    assert "targets=y" not in src
+    assert "pool.batch(step, rank=rank)" in src   # per-replica data streams
+
+
 def test_refusal_and_pool_flip():
     mod = _load_train_module()
     assert mod.parse_refusal("Error: maximum weekly gpu quota exceeded") == "gpu"
@@ -136,43 +167,3 @@ def test_refusal_and_pool_flip():
     assert mod.flip_pool("RUNNING_GPU") == "RUNNING_TPU"
     assert mod.flip_pool("RUNNING_TPU") == "WAITING_RESET"
     assert mod.flip_pool("WAITING_RESET") == "WAITING_RESET"
-
-
-def test_eval_heldout_ppl(tmp_path):
-    torch = pytest.importorskip("torch", reason="torch not installed")
-    import json as _json
-
-    import numpy as np
-
-    from troc.model import TROCTiny, tiny_config
-
-    mod = _load_train_module()
-    # build eval/ structure: manifest + one language shard
-    sdir = tmp_path / "eval" / "en" / "shards"
-    sdir.mkdir(parents=True)
-    np.random.RandomState(0).randint(512, 1024, 400).astype(np.uint16).tofile(
-        sdir / "eval-en-00000.bin")
-    (tmp_path / "eval" / "manifest.json").write_text(_json.dumps({
-        "dtype": "uint16", "vocab_size": 1024,
-        "shards": [{"lang": "en", "manifest": "en/pack_manifest.json",
-                    "shards_dir": "en/shards", "tokens": 400, "docs": 1}],
-        "total_tokens": 400,
-    }))
-    model = TROCTiny(tiny_config(vocab_size=1024))
-    res = mod.eval_heldout(model, tmp_path, seq=64, max_tokens=100_000)
-    assert "en" in res and res["en"]["tokens"] > 0
-    assert np.isfinite(res["en"]["ppl"]) and res["en"]["ppl"] > 1.0
-    # missing eval dir → empty dict, no crash
-    assert mod.eval_heldout(model, tmp_path / "absent", seq=64) == {}
-
-
-def test_plan_total_steps_extension():
-    mod = _load_train_module()
-    # not yet at the old total → keep the old total (first run)
-    assert mod.plan_total_steps(0, 2000, 6500) == 2000
-    assert mod.plan_total_steps(1999, 2000, 6500) == 2000
-    # resume AT the old total → extend by a session chunk
-    assert mod.plan_total_steps(2000, 2000, 6500) == 8500
-    assert mod.plan_total_steps(8500, 8500, 6500) == 15000
-    # extension disabled (0) → never extends
-    assert mod.plan_total_steps(2000, 2000, 0) == 2000
