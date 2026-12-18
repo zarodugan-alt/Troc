@@ -49,6 +49,11 @@ kt() { local t="$1"; shift; timeout "$t" "$@"; }
 # the 4h job cap is never exceeded — long waits chain across runs.
 push_successor() {              # $1 = workflow file, $2 = reason
   local wf="$1" reason="$2" ts
+  # sync to the branch tip FIRST: fixes may have been pushed while this run
+  # slept/waited — successors must inherit them, and pushing a commit whose
+  # parent is no longer the tip would be rejected (killing the chain).
+  git fetch -q origin "$GITHUB_REF_NAME"
+  git reset --hard -q "origin/$GITHUB_REF_NAME"
   ts=$(date -u +%FT%TZ)
   git config user.name "troc-auto-continue"
   git config user.email "troc-auto-continue@users.noreply.github.com"
@@ -179,6 +184,17 @@ fi
 if [ "$PRE_CODE" -eq 0 ] && echo "$PRE_LOW" | grep -qE "running|queued"; then
   echo "::notice::kernel already alive (${PRE_STATUS}) — watching WITHOUT push so the live session isn't killed"
 else
+  # never start a session we can't finish: low remaining quota → bridge to
+  # the reset instead (Kaggle would accept the push and kill it mid-session).
+  PREQ=$(kt 60 kaggle quota 2>&1 || true)
+  PREH=$(echo "$PREQ" | grep -iE "^[[:space:]]*GPU[[:space:]]" | head -1 \
+    | awk '{print $3}' | tr -d 'h' || true)
+  if [ -n "$PREH" ] && awk -v r="$PREH" -v n=3.6 'BEGIN { exit !(r+0 < n+0) }'; then
+    echo "::notice::pre-push quota ${PREH}h < 3.6h needed — bridging instead of pushing"
+    if quota_continue GPU 3.6; then
+      exit 0
+    fi
+  fi
   echo "Pushing ${FULL} (T4, session ${SESSION_S}s)…"
   set +e
   PUSH_OUT=$(kt 300 kaggle kernels push -p "$DIR" --accelerator NvidiaTeslaT4 -t "$SESSION_S" 2>&1)
@@ -261,6 +277,9 @@ case "$LOW" in
 esac
 
 # ---- success: pull metrics line out of the kernel logs -------------------- #
+# give the in-kernel tail (EDGE export ≈30s + log stream flush) time to land
+# before the final fetch — otherwise EDGE_JSON is missing from annotations.
+sleep 45
 LOGS=$(fetch_logs)
 METRIC_LINE=$(echo "$LOGS" | grep "TRAIN_METRICS_JSON:" | tail -1 | cut -d: -f2- || true)
 if [ -n "$METRIC_LINE" ]; then

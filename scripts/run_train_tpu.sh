@@ -29,6 +29,10 @@ SCRIPT_T0=$(date +%s)
 JOB_CAP_S=$((330 * 60))        # workflow timeout-minutes: 330
 push_successor() {              # $1 = workflow file, $2 = reason
   local wf="$1" reason="$2" ts
+  # sync to the branch tip FIRST (inherit fixes pushed while waiting; a
+  # non-fast-forward successor push would otherwise kill the chain)
+  git fetch -q origin "$GITHUB_REF_NAME"
+  git reset --hard -q "origin/$GITHUB_REF_NAME"
   ts=$(date -u +%FT%TZ)
   git config user.name "troc-auto-continue"
   git config user.email "troc-auto-continue@users.noreply.github.com"
@@ -185,6 +189,16 @@ fi
 
 # ---- push (this also STARTS the run) ------------------------------------- #
 if [ "$SKIP_PUSH" -eq 0 ]; then
+  # never start a session we can't finish: low remaining quota → bridge
+  PREQ=$(kt 60 kaggle quota 2>&1 || true)
+  PREH=$(echo "$PREQ" | grep -iE "^[[:space:]]*${QUOTA_KEY}[[:space:]]" | head -1 \
+    | awk '{print $3}' | tr -d 'h' || true)
+  if [ -n "$PREH" ] && awk -v r="$PREH" -v n="$NEED_H" 'BEGIN { exit !(r+0 < n+0) }'; then
+    echo "::notice::pre-push quota ${PREH}h < ${NEED_H}h needed — bridging instead of pushing"
+    if quota_continue "$QUOTA_KEY" "$NEED_H"; then
+      exit 0
+    fi
+  fi
   echo "Pushing ${FULL} (${ACCEL}, session ${SESSION_S}s)…"
   set +e
   PUSH_OUT=""
@@ -310,6 +324,8 @@ case "$LOW" in
 esac
 
 # ---- success: pull metrics line out of the kernel logs -------------------- #
+# let the in-kernel tail (EDGE export ≈30s + stream flush) land first
+sleep 45
 LOGS=$(kt 180 kaggle kernels logs "$FULL" 2>&1 || true)
 METRIC_LINE=$(echo "$LOGS" | grep "TRAIN_METRICS_JSON:" | tail -1 | cut -d: -f2-)
 if [ -n "$METRIC_LINE" ]; then

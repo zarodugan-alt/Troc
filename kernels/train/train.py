@@ -702,7 +702,10 @@ def train_loop(backend: str, rank: int = 0) -> int:
                         "sentencepiece"], check=False, timeout=300)
                 import sentencepiece as spm
 
-            from troc.config import RESERVED as _RES
+            # NOTE: use RESERVED directly — the bundle strips `from troc.…
+            # import …` lines, so an aliased _RES is undefined in the pushed
+            # kernel (NameError → GEN_FAILED; local runs import it fine).
+            from troc.config import RESERVED
 
             sp_tok = spm.SentencePieceProcessor()
             sp_tok.load(str(tok_path))
@@ -710,10 +713,10 @@ def train_loop(backend: str, rank: int = 0) -> int:
             gens = []
             for prompt in ("The history of Nepal",
                            "In machine learning, a transformer"):
-                pid = [_RES + i for i in sp_tok.encode(prompt, out_type=int)]
+                pid = [RESERVED + i for i in sp_tok.encode(prompt, out_type=int)]
                 got = sample_text(model, pid, device, amp_ctx,
                                   max_new=gen_len, temperature=0.8)
-                text = sp_tok.decode([i - _RES for i in got]) if got else ""
+                text = sp_tok.decode([i - RESERVED for i in got]) if got else ""
                 gens.append({"prompt": prompt, "gen": text})
             print("GEN_JSON:" + json.dumps(gens, ensure_ascii=False,
                                            separators=(",", ":")),
