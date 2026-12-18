@@ -31,8 +31,12 @@ push_successor() {              # $1 = workflow file, $2 = reason
   local wf="$1" reason="$2" ts
   # sync to the branch tip FIRST (inherit fixes pushed while waiting; a
   # non-fast-forward successor push would otherwise kill the chain)
-  git fetch -q origin "+refs/heads/$GITHUB_REF_NAME:refs/remotes/origin/$GITHUB_REF_NAME"
-  git reset --hard -q "origin/$GITHUB_REF_NAME"
+  # Called from `if`/`||` contexts → errexit disabled in the whole body;
+  # every step must fail loudly or a rejected push masquerades as success.
+  git fetch -q origin "+refs/heads/$GITHUB_REF_NAME:refs/remotes/origin/$GITHUB_REF_NAME" \
+    || { echo "::error::auto-continue: fetch failed — chain broken"; exit 1; }
+  git reset --hard -q "origin/$GITHUB_REF_NAME" \
+    || { echo "::error::auto-continue: reset-to-tip failed — chain broken"; exit 1; }
   ts=$(date -u +%FT%TZ)
   git config user.name "troc-auto-continue"
   git config user.email "troc-auto-continue@users.noreply.github.com"
@@ -43,9 +47,12 @@ s = p.read_text()
 s = re.sub(r"# AUTO-CONTINUE[^\n]*\n?", "", s)
 p.write_text(s.rstrip("\n") + f"\n# AUTO-CONTINUE {ts}\n")
 PY
-  git add "$wf"
-  git commit -q -m "auto-continue: ${reason}"
-  git push -q origin "HEAD:refs/heads/${GITHUB_REF_NAME}"
+  [ $? -eq 0 ] || { echo "::error::auto-continue: marker bump failed — chain broken"; exit 1; }
+  git add "$wf" || { echo "::error::auto-continue: git add failed — chain broken"; exit 1; }
+  git commit -q -m "auto-continue: ${reason}" \
+    || { echo "::error::auto-commit failed — chain broken"; exit 1; }
+  git push -q origin "HEAD:refs/heads/${GITHUB_REF_NAME}" \
+    || { echo "::error::auto-continue: push rejected — chain broken"; exit 1; }
   echo "::notice::auto-continue → successor run queued (${reason})"
 }
 quota_continue() {              # $1 = quota row, $2 = hours a session needs

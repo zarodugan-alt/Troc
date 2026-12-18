@@ -52,8 +52,14 @@ push_successor() {              # $1 = workflow file, $2 = reason
   # sync to the branch tip FIRST: fixes may have been pushed while this run
   # slept/waited — successors must inherit them, and pushing a commit whose
   # parent is no longer the tip would be rejected (killing the chain).
-  git fetch -q origin "+refs/heads/$GITHUB_REF_NAME:refs/remotes/origin/$GITHUB_REF_NAME"
-  git reset --hard -q "origin/$GITHUB_REF_NAME"
+  # This function is always called from an `if`/`||` context, where bash
+  # disables errexit for the WHOLE body — every step must fail loudly itself,
+  # otherwise a rejected push falls through to the success echo (observed:
+  # "successor run queued" with no run created and the chain dying quietly).
+  git fetch -q origin "+refs/heads/$GITHUB_REF_NAME:refs/remotes/origin/$GITHUB_REF_NAME" \
+    || { echo "::error::auto-continue: fetch failed — chain broken"; exit 1; }
+  git reset --hard -q "origin/$GITHUB_REF_NAME" \
+    || { echo "::error::auto-continue: reset-to-tip failed — chain broken"; exit 1; }
   ts=$(date -u +%FT%TZ)
   git config user.name "troc-auto-continue"
   git config user.email "troc-auto-continue@users.noreply.github.com"
@@ -64,9 +70,12 @@ s = p.read_text()
 s = re.sub(r"# AUTO-CONTINUE[^\n]*\n?", "", s)
 p.write_text(s.rstrip("\n") + f"\n# AUTO-CONTINUE {ts}\n")
 PY
-  git add "$wf"
-  git commit -q -m "auto-continue: ${reason}"
-  git push -q origin "HEAD:refs/heads/${GITHUB_REF_NAME}"
+  [ $? -eq 0 ] || { echo "::error::auto-continue: marker bump failed — chain broken"; exit 1; }
+  git add "$wf" || { echo "::error::auto-continue: git add failed — chain broken"; exit 1; }
+  git commit -q -m "auto-continue: ${reason}" \
+    || { echo "::error::auto-continue: commit failed — chain broken"; exit 1; }
+  git push -q origin "HEAD:refs/heads/${GITHUB_REF_NAME}" \
+    || { echo "::error::auto-continue: push rejected — chain broken"; exit 1; }
   echo "::notice::auto-continue → successor run queued (${reason})"
 }
 
