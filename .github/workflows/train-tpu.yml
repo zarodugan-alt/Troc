@@ -60,12 +60,14 @@ jobs:
       TROC_CKPT: ${{ vars.TROC_CKPT || '1' }}
       TROC_CKPT_EVERY: ${{ vars.TROC_CKPT_EVERY || '250' }}
       TROC_AMP: ${{ vars.TROC_AMP || 'bf16' }}
-      # One-shot queue reset for the troc1-tpu-001 request that wedged in
-      # QUEUE ~30h (2026-12-16→18, quota untouched): run 50216001069 was
-      # queued with '1' (delete never-run + fresh push). This commit is
-      # deliberately '0' again — wait-mode is the steady state; a fresh
-      # capacity queue must never be deleted by later runs.
-      TROC_SLOT_RESET: ${{ vars.TROC_SLOT_RESET || '0' }}
+      # One-shot queue reset for the troc1-tpu-001 request wedged in QUEUE
+      # ~30h (2026-12-16→18, quota untouched). Run 50216001069 carried the
+      # first '1' but was auto-cancelled while PENDING — GitHub cancels
+      # pending concurrency jobs when a newer run arrives (cancel-in-progress
+      # only protects RUNNING jobs). Re-armed here; FLIP BACK TO '0' once this
+      # run is observed RUNNING, so a later fresh capacity queue is never
+      # deleted. Do not push TPU-path changes while this run is pending.
+      TROC_SLOT_RESET: ${{ vars.TROC_SLOT_RESET || '1' }}
     steps:
       - uses: actions/checkout@v4
 
