@@ -69,6 +69,10 @@ jobs:
       # auto-cancels PENDING concurrency runs on newer arrivals, so don't
       # push TPU-path changes while a reset run is pending.
       TROC_SLOT_RESET: ${{ vars.TROC_SLOT_RESET || '0' }}
+      # Wait-chain status: requests wait-mode every ~2h (120min grace
+      # per run, pending run takes over). Fresh request (kernel v1) has
+      # been queued since 2026-12-18 05:17 UTC — capacity, not wedge.
+      # TPU+GPU quota both reset 2026-12-19T00:00Z.
     steps:
       - uses: actions/checkout@v4
 
