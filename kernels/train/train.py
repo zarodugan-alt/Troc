@@ -42,6 +42,11 @@ CKPT_ROOT = WORK / "checkpoints"
 HEARTBEAT = WORK / "heartbeat.json"
 STATE_FILE = WORK / "run_state.json"
 METRICS_FILE = WORK / "train_metrics.json"
+# Slug of THIS kernel, stamped into the bundle by run_train*.sh. Kaggle gives
+# every session an EMPTY /kaggle/working, so resuming across sessions needs
+# the previous session's committed OUTPUT pulled back in — see
+# _restore_prior_output(). "" (unbundled spike runs) = pull disabled.
+TROC_KERNEL_SLUG = ""
 
 HEARTBEAT_INTERVAL_S = 600                    # 10 minutes (ARCH §8)
 REFUSAL_PATTERNS = [
@@ -745,8 +750,39 @@ def _tpu_worker(rank: int, backend: str) -> None:
         raise
 
 
+def _restore_prior_output() -> None:
+    """Pull the previous session's committed kernel output so recover() can
+    resume. Why this exists: a Kaggle session starts with an EMPTY
+    /kaggle/working — checkpoints only come back if we fetch them (the old
+    line's "working persists per-kernel" assumption was wrong: every session
+    reported plan [0,2000]). Runs ONCE in main() before any spawn, so the
+    multi-rank workers never race the download. Best-effort by design: the
+    first-ever run has no output yet, and a pull failure must degrade to a
+    fresh start, never kill the session."""
+    if not Path("/kaggle").exists():
+        return                                   # local smoke / unit test
+    slug = TROC_KERNEL_SLUG or os.environ.get("TROC_KERNEL_SLUG", "")
+    if not slug:
+        return                                   # unbundled push (spike)
+    from troc.checkpoint import recover
+    if recover(CKPT_ROOT) is not None:
+        return                                   # local checkpoint already good
+    import subprocess
+    print(f"[restore] no local checkpoint — pulling prior output of {slug}",
+          flush=True)
+    try:
+        r = subprocess.run(
+            ["kaggle", "kernels", "output", slug, "-p", str(WORK)],
+            capture_output=True, text=True, timeout=1500)
+        tail = ((r.stdout or "") + (r.stderr or ""))[-300:].replace("\n", " ")
+        print(f"[restore] pull rc={r.returncode} … {tail}", flush=True)
+    except Exception as exc:
+        print(f"[restore] pull failed ({exc}) — starting fresh", flush=True)
+
+
 def main() -> int:
     backend = detect_backend()
+    _restore_prior_output()
     if backend.startswith("tpu") and os.environ.get("TROC_TPUSINGLE") != "1":
         try:
             import torch_xla.distributed.xla_multiprocessing as xmp

@@ -7,16 +7,18 @@
 # Session-preserving logic (why this exists):
 #   * A push while the kernel is RUNNING would kill the live session and waste
 #     GPU quota — so if a session is already alive we WATCH it instead.
-#   * GitHub jobs cap out long before Kaggle sessions do; when our poll budget
-#     ends while training continues, we report progress (last heartbeats) and
-#     exit 0 — checkpoints persist in /kaggle/working, so the next run resumes.
-#   * Annotations are emitted as ONE compact line each: GitHub silently caps
-#     per-step annotations and multi-line dumps were getting swallowed.
+# * GitHub jobs cap out long before Kaggle sessions do; when our poll budget
+#   ends while training continues, we report progress (last heartbeats) and
+#   exit 0 — the NEXT session resumes because train.py pulls this kernel's
+#   committed output (checkpoints/) at startup (_restore_prior_output).
+# * Annotations are emitted as ONE compact line each: GitHub silently caps
+#   per-step annotations and multi-line dumps were getting swallowed.
 #
-# Why no output fetch: checkpoints (GBs) stay in /kaggle/working — Kaggle
-# persists that per-kernel, so a re-run RESUMES from the newest checkpoint
-# (that is the kill-test story). Small metrics come back via kernel logs →
-# annotation; GitHub artifact hosts are unreachable from the agent sandbox.
+# Cross-session resume (the 2026-12-18 fix): Kaggle gives every session an
+# EMPTY /kaggle/working — the old "working persists per-kernel" assumption
+# was wrong (v7/v8/v9 all restarted at plan [0,2000]). The bundle now bakes
+# in the kernel slug and train.py runs `kaggle kernels output <slug>` before
+# recover(). Metrics/logs still come back via kernel logs → annotation.
 
 set -euo pipefail
 
@@ -58,6 +60,21 @@ meta["id"] = full
 meta["dataset_sources"] = [corpus]
 pathlib.Path(d, "kernel-metadata.json").write_text(json.dumps(meta, indent=2))
 print(f"metadata id → {full}; dataset → {corpus}")
+PY
+
+# ---- stamp the kernel slug into the bundle --------------------------------- #
+# In-session restore: Kaggle sessions start with an EMPTY /kaggle/working, so
+# train.py pulls the previous session's committed output (checkpoints/) before
+# recover(). The slug can't be an env var inside the kernel — bake it in.
+python3 - "$DIR/train_full.py" "$FULL" <<'PY'
+import pathlib, sys
+p, full = pathlib.Path(sys.argv[1]), sys.argv[2]
+s = p.read_text()
+marker = 'TROC_KERNEL_SLUG = ""'
+if marker not in s:
+    raise SystemExit(f"slug marker {marker!r} missing from {p} — bundle changed?")
+p.write_text(s.replace(marker, f'TROC_KERNEL_SLUG = "{full}"', 1))
+print(f"stamped {p.name} → {full}")
 PY
 
 # ---- fetch logs (retry: stream lags right at session end) ----------------- #

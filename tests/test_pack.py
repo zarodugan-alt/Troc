@@ -192,3 +192,18 @@ def test_sample_text_masks_reserved_and_is_deterministic():
     assert 0 <= len(got1) <= 16              # EOS may stop early
     assert all(512 <= i < 600 for i in got1) # reserved rows masked
     assert m.training is False               # was eval → stays eval
+
+
+def test_restore_prior_output_is_noop_off_kaggle(monkeypatch):
+    """No /kaggle → return before touching subprocess (local/CI safety)."""
+    import subprocess
+    if Path("/kaggle").exists():
+        pytest.skip("host unexpectedly has /kaggle")
+    mod = _load_train_module()
+    monkeypatch.setattr(mod, "TROC_KERNEL_SLUG", "user/kernel")
+
+    def _boom(*a, **k):
+        raise AssertionError("subprocess must not run off-Kaggle")
+
+    monkeypatch.setattr(subprocess, "run", _boom)
+    assert mod._restore_prior_output() is None

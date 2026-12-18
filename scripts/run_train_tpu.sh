@@ -85,6 +85,20 @@ print(f"metadata id → {full}; title → {meta['title']}; dataset → {corpus};
       f"pool → {pool}")
 PY
 
+# ---- stamp the kernel slug into the bundle --------------------------------- #
+# In-session restore (same as run_train.sh): the kernel pulls its previous
+# committed output at startup so checkpoints resume instead of restarting.
+python3 - "$DIR/train_full.py" "$FULL" <<'PY'
+import pathlib, sys
+p, full = pathlib.Path(sys.argv[1]), sys.argv[2]
+s = p.read_text()
+marker = 'TROC_KERNEL_SLUG = ""'
+if marker not in s:
+    raise SystemExit(f"slug marker {marker!r} missing from {p} — bundle changed?")
+p.write_text(s.replace(marker, f'TROC_KERNEL_SLUG = "{full}"', 1))
+print(f"stamped {p.name} → {full}")
+PY
+
 # ---- pre-push: never stomp an in-flight QUEUED request ------------------- #
 # Kaggle allows ONE batch TPU session per account ("Maximum batch TPU
 # session count of 1 reached"). If OUR slug is already QUEUED, that request
