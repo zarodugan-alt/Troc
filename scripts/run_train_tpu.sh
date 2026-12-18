@@ -226,6 +226,12 @@ if [ -n "$METRIC_LINE" ]; then
 else
   echo "::warning::kernel succeeded but produced no TRAIN_METRICS_JSON line"
 fi
-HB=$(echo "$LOGS" | grep -E "step=[0-9]+ loss=" | tail -3)
-{ echo "### ✅ ${FULL}"; echo '```'; echo "$HB"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+GEN_LINE=$(echo "$LOGS" | grep "GEN_JSON:" | tail -1 | cut -d: -f2- || true)
+if [ -n "$GEN_LINE" ]; then
+  echo "::notice::generated text → ${GEN_LINE}"
+fi
+HB=$(echo "$LOGS" | grep -E "step=[0-9]+ loss=" | tail -3 || true)
+{ echo "### ✅ ${FULL}"; echo '```'; echo "$HB"
+  [ -n "$GEN_LINE" ] && { echo; echo "generated:"; echo "$GEN_LINE"; }
+  echo '```'; } >> "$GITHUB_STEP_SUMMARY"
 echo "Training run complete."

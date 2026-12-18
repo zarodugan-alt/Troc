@@ -193,6 +193,12 @@ EVAL_SKIP=$(echo "$LOGS" | grep "EVAL_SKIP:" | tail -1 | cut -d: -f2- || true)
 if [ -n "$EVAL_SKIP" ]; then
   echo "::notice::held-out eval skipped → ${EVAL_SKIP}"
 fi
+GEN_LINE=$(echo "$LOGS" | grep "GEN_JSON:" | tail -1 | cut -d: -f2- || true)
+if [ -n "$GEN_LINE" ]; then
+  echo "::notice::generated text → ${GEN_LINE}"
+fi
 HB=$(echo "$LOGS" | grep -E "step=[0-9]+ loss=" | tail -3 || true)
-{ echo "### ✅ ${FULL}"; echo '```'; echo "$HB"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+{ echo "### ✅ ${FULL}"; echo '```'; echo "$HB"
+  [ -n "$GEN_LINE" ] && { echo; echo "generated:"; echo "$GEN_LINE"; }
+  echo '```'; } >> "$GITHUB_STEP_SUMMARY"
 echo "Training run complete."

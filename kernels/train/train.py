@@ -389,6 +389,48 @@ class _NoAmp:
         return False
 
 
+def sample_text(model, prompt_ids: list[int], device, amp_ctx,
+                max_new: int = 80, temperature: float = 0.8,
+                seed: int = SEED) -> list[int]:
+    """Sample a continuation from `prompt_ids` (deliverable: generated text).
+
+    Cache-free full re-forward each step — works for TROCTiny and TROC1
+    alike, on CPU/CUDA/TPU. Reserved rows (< RESERVED) are never sampled;
+    EOS_ID stays available as the stop token. Deterministic under `seed`.
+    """
+    import torch
+
+    from troc.config import EOS_ID, RESERVED
+
+    was_training = model.training
+    model.eval()
+    gen: list[int] = []
+    g = torch.Generator(device="cpu")
+    g.manual_seed(int(seed))
+    with torch.no_grad():
+        seq = list(prompt_ids)
+        for _ in range(max_new):
+            x = torch.tensor([seq], dtype=torch.long, device=device)
+            with amp_ctx():
+                logits = model(x)["logits"][0, -1].float()   # (V,)
+            raw = logits.clone()
+            logits[:RESERVED] = -float("inf")     # no reserved specials
+            logits[EOS_ID] = raw[EOS_ID]          # …except EOS as stop
+            if temperature and temperature > 0:
+                probs = torch.softmax(logits / temperature, dim=-1)
+                nid = int(torch.multinomial(probs.cpu(), 1,
+                                            generator=g).item())
+            else:
+                nid = int(torch.argmax(logits).item())
+            if nid == EOS_ID:
+                break
+            gen.append(nid)
+            seq.append(nid)
+    if was_training:
+        model.train()
+    return gen
+
+
 def train_loop(backend: str, rank: int = 0) -> int:
     """The actual training loop — runs on CPU/CUDA directly, and once per
     XLA device when spawned by main() on a TPU VM.
@@ -635,6 +677,34 @@ def train_loop(backend: str, rank: int = 0) -> int:
     held_end = eval_heldout(model, data_dir, SEQ)
     _emit_eval("end", MAX_STEPS, held_end)
     metrics["heldout_ppl"] = {"start": held_start, "end": held_end}
+
+    # sample text from the just-trained weights (deliverable: generated
+    # text each session — one line the workflows surface as an annotation)
+    try:
+        tok_path = data_dir / "tokenizer.model"
+        if not tok_path.is_file():
+            print("GEN_SKIP: no tokenizer.model under data_dir", flush=True)
+        else:
+            import sentencepiece as spm
+
+            from troc.config import RESERVED as _RES
+
+            sp_tok = spm.SentencePieceProcessor()
+            sp_tok.load(str(tok_path))
+            gen_len = int(os.environ.get("TROC_GEN_LEN", "80"))
+            gens = []
+            for prompt in ("The history of Nepal",
+                           "In machine learning, a transformer"):
+                pid = [_RES + i for i in sp_tok.encode(prompt, out_type=int)]
+                got = sample_text(model, pid, device, amp_ctx,
+                                  max_new=gen_len, temperature=0.8)
+                text = sp_tok.decode([i - _RES for i in got]) if got else ""
+                gens.append({"prompt": prompt, "gen": text})
+            print("GEN_JSON:" + json.dumps(gens, ensure_ascii=False,
+                                           separators=(",", ":")),
+                  flush=True)
+    except Exception:
+        print("GEN_FAILED: " + traceback.format_exc()[-400:], flush=True)
 
     from troc.checkpoint import atomic_write_json
 
