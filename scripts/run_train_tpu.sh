@@ -24,6 +24,56 @@ set -euo pipefail
 # that as failure, never hang.
 kt() { local t="$1"; shift; timeout "$t" "$@"; }
 
+# ---- auto-continue (same design as run_train.sh) -------------------------- #
+SCRIPT_T0=$(date +%s)
+JOB_CAP_S=$((330 * 60))        # workflow timeout-minutes: 330
+push_successor() {              # $1 = workflow file, $2 = reason
+  local wf="$1" reason="$2" ts
+  ts=$(date -u +%FT%TZ)
+  git config user.name "troc-auto-continue"
+  git config user.email "troc-auto-continue@users.noreply.github.com"
+  python3 - "$wf" "$ts" <<'PY'
+import pathlib, re, sys
+p, ts = pathlib.Path(sys.argv[1]), sys.argv[2]
+s = p.read_text()
+s = re.sub(r"# AUTO-CONTINUE[^\n]*\n?", "", s)
+p.write_text(s.rstrip("\n") + f"\n# AUTO-CONTINUE {ts}\n")
+PY
+  git add "$wf"
+  git commit -q -m "auto-continue: ${reason}"
+  git push -q origin "HEAD:refs/heads/${GITHUB_REF_NAME}"
+  echo "::notice::auto-continue → successor run queued (${reason})"
+}
+quota_continue() {              # $1 = quota row, $2 = hours a session needs
+  local row="$1" need_h="$2"
+  local q line remaining reset_t now epoch delay budget sleep_s
+  q=$(kt 60 kaggle quota 2>&1 || true)
+  line=$(echo "$q" | grep -iE "^[[:space:]]*${row}[[:space:]]" | head -1 || true)
+  [ -z "$line" ] && return 1
+  remaining=$(echo "$line" | awk '{print $3}' | tr -d 'h')
+  reset_t=$(echo "$line" | awk '{print $5}')
+  case "$remaining" in *[!0-9.]*|"") return 1 ;; esac
+  epoch=$(date -d "$reset_t" +%s 2>/dev/null || true)
+  [ -z "${epoch:-}" ] && return 1
+  now=$(date +%s)
+  delay=$(( epoch + 90 - now )); [ "$delay" -lt 0 ] && delay=0
+  budget=$(( SCRIPT_T0 + JOB_CAP_S - now - 300 )); [ "$budget" -lt 60 ] && budget=60
+  sleep_s=$delay
+  if awk -v r="$remaining" -v n="$need_h" 'BEGIN { exit !(r+0 >= n+0) }'; then
+    sleep_s=0
+  elif [ "$sleep_s" -eq 0 ]; then
+    sleep_s=600
+  fi
+  [ "$sleep_s" -gt "$budget" ] && sleep_s=$budget
+  if [ "$sleep_s" -gt 0 ]; then
+    echo "::notice::quota ${row} ${remaining}h < ${need_h}h needed — auto-continue sleeping ${sleep_s}s (reset ${reset_t}, stage budget ${budget}s)"
+    sleep "$sleep_s"
+  fi
+  push_successor ".github/workflows/train-tpu.yml" \
+    "quota ${row} ${remaining}h, reset ${reset_t}"
+  return 0
+}
+
 SESSION_S="${1:-10800}"
 POOL="${2:-tpu}"
 DIR="kernels/train"
@@ -36,6 +86,10 @@ case "$POOL" in
 esac
 FULL="${OWNER}/${SLUG}"
 CORPUS_REF="${OWNER}/troc-corpus-v1"
+# hours a session needs before we're willing to start one (T4 fresh session
+# ≈3.4h; TPU speed unmeasured → conservative 2.0h)
+NEED_H=2.0
+if [ "$POOL" = "gpu" ]; then NEED_H=3.6; fi
 
 # ---- quota preflight: exact remaining hours, no guessing ------------------ #
 QUOTA_OUT=$(kt 60 kaggle quota 2>&1 || true)
@@ -148,16 +202,21 @@ if [ "$SKIP_PUSH" -eq 0 ]; then
   set -e
   echo "$PUSH_OUT"
   echo "::notice::push exit=${PUSH_CODE} → $(echo "$PUSH_OUT" | tr '\n' '|' | cut -c1-500)"
+  # quota refusal before the exit-code bail-out (either exit code carries the
+  # message; auto-continue owns the bridge-to-reset case).
+  if echo "$PUSH_OUT" | grep -qi "quota"; then
+    if quota_continue "$QUOTA_KEY" "$NEED_H"; then
+      exit 0
+    fi
+    echo "::error::Quota exhausted → WAITING_RESET (weekly reset ~Sat 00:00 UTC)"
+    exit 3
+  fi
   if [ "$PUSH_CODE" -ne 0 ]; then
     echo "::error::kaggle kernels push failed for ${FULL}: $(echo "$PUSH_OUT" | head -5 | tr '\n' '|')"
     exit "$PUSH_CODE"
   fi
   LIST_OUT=$(kt 60 kaggle kernels list --mine --page-size 5 2>&1 || true)
   echo "::notice::my kernels after push → $(echo "$LIST_OUT" | tr '\n' '|' | cut -c1-400)"
-  if echo "$PUSH_OUT" | grep -qi "quota"; then
-    echo "::error::Quota exhausted → WAITING_RESET (weekly reset ~Sat 00:00 UTC)"
-    exit 3
-  fi
 fi
 
 # ---- poll status ---------------------------------------------------------- #
@@ -169,6 +228,12 @@ echo "Polling ${FULL}…"
 QUEUE_GRACE_MIN=$(( (${QUEUE_GRACE_S:-7200} + 59) / 60 ))   # default 120 min
 SESSION_MIN=$(( (SESSION_S + 59) / 60 ))
 POLL_MAX=$(( QUEUE_GRACE_MIN + SESSION_MIN + 5 ))
+# never outlive the GitHub job (timeout-minutes: 330) — stop polling early
+# with the session still alive and let a successor run take over, so a long
+# session can't kill the wait/train chain via a hard job kill.
+AVAIL_MIN=$(( (JOB_CAP_S - ( $(date +%s) - SCRIPT_T0 ) - 600) / 60 ))
+if [ "$AVAIL_MIN" -lt 1 ]; then AVAIL_MIN=1; fi
+if [ "$POLL_MAX" -gt "$AVAIL_MIN" ]; then POLL_MAX=$AVAIL_MIN; fi
 STATUS=""
 QMIN=0
 RMIN=0
@@ -187,8 +252,11 @@ for i in $(seq 1 "$POLL_MAX"); do
         echo "::notice::still QUEUED after ${QMIN}min (TPU capacity queue?) — grace ${QUEUE_GRACE_MIN}min, quota untouched"
         ;; esac
       if [ "$QMIN" -gt "$QUEUE_GRACE_MIN" ]; then
-        echo "::error::${FULL} never left QUEUE after ${QUEUE_GRACE_MIN}min — TPU capacity unavailable or request rejected. Inspect the kernel page; NO quota was consumed."
-        exit 1
+        echo "::notice::${FULL} never left QUEUE after ${QUEUE_GRACE_MIN}min — capacity wait continues via successor (NO quota consumed)"
+        push_successor ".github/workflows/train-tpu.yml" \
+          "TPU queue wait stage ${QMIN}min — still QUEUED" \
+          || { echo "::error::successor push failed — chain broken"; exit 1; }
+        exit 0
       fi
       continue ;;
     *running*|*processing*)
@@ -231,7 +299,14 @@ done
 LOW=$(echo "$STATUS" | tr '[:upper:]' '[:lower:]')
 case "$LOW" in
   *complete*|*success*) ;;
-  *) echo "::error::${FULL} still '${STATUS}' after queue-grace + session window"; exit 1 ;;
+  *running*|*queued*|*starting*|*processing*|*pending*)
+    # poll window over but the session/queue is alive → successor watcher
+    echo "::notice::${FULL} still '${STATUS}' at poll end — successor run queued"
+    push_successor ".github/workflows/train-tpu.yml" \
+      "poll window over — still ${STATUS}" \
+      || { echo "::error::successor push failed — chain broken"; exit 1; }
+    exit 0 ;;
+  *) echo "::error::${FULL} unexpected '${STATUS}' after queue-grace + session window"; exit 1 ;;
 esac
 
 # ---- success: pull metrics line out of the kernel logs -------------------- #
@@ -267,4 +342,6 @@ HB=$(echo "$LOGS" | grep -E "step=[0-9]+ loss=" | tail -3 || true)
   [ -n "$RESUME_LINE" ] && { echo; echo "resume: $RESUME_LINE"; }
   [ -n "$EDGE_LINE" ] && { echo; echo "edge: $EDGE_LINE"; }
   echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+# session complete → chain the next one autonomously (quota-aware)
+quota_continue "$QUOTA_KEY" "$NEED_H" || true
 echo "Training run complete."

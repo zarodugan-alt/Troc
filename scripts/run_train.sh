@@ -22,6 +22,9 @@
 
 set -euo pipefail
 
+SCRIPT_T0=$(date +%s)
+JOB_CAP_S=$((4 * 60 * 60))     # workflow timeout-minutes: 240
+
 SESSION_S="${1:-43200}"        # Kaggle session cap (-t); GPU max = 12h
 POLL_BUDGET_S="${2:-13500}"    # watcher budget; ≤225 min to fit the GH job
 DIR="kernels/train"
@@ -38,6 +41,60 @@ echo "::notice::run_train v2 start — session ${SESSION_S}s, poll budget ${POLL
 # Every kaggle call gets a wall-clock timeout: status/list 60s, push 300s,
 # logs 180s. `timeout` exits 124 — callers treat that as failure, never hang.
 kt() { local t="$1"; shift; timeout "$t" "$@"; }
+
+# ---- auto-continue: keep training without a human ------------------------- #
+# One successor push per run, then the caller exits. The successor commit only
+# bumps a marker comment inside train.yml (which is in the workflow's own
+# paths filter) so the push re-triggers this workflow. Sleeps are bounded so
+# the 4h job cap is never exceeded — long waits chain across runs.
+push_successor() {              # $1 = workflow file, $2 = reason
+  local wf="$1" reason="$2" ts
+  ts=$(date -u +%FT%TZ)
+  git config user.name "troc-auto-continue"
+  git config user.email "troc-auto-continue@users.noreply.github.com"
+  python3 - "$wf" "$ts" <<'PY'
+import pathlib, re, sys
+p, ts = pathlib.Path(sys.argv[1]), sys.argv[2]
+s = p.read_text()
+s = re.sub(r"# AUTO-CONTINUE[^\n]*\n?", "", s)
+p.write_text(s.rstrip("\n") + f"\n# AUTO-CONTINUE {ts}\n")
+PY
+  git add "$wf"
+  git commit -q -m "auto-continue: ${reason}"
+  git push -q origin "HEAD:refs/heads/${GITHUB_REF_NAME}"
+  echo "::notice::auto-continue → successor run queued (${reason})"
+}
+
+quota_continue() {              # $1 = quota row (GPU), $2 = hours a session needs
+  # 0 = successor pushed; 1 = no quota signal (caller keeps old behavior)
+  local row="$1" need_h="$2"
+  local q line remaining reset_t now epoch delay budget sleep_s
+  q=$(kt 60 kaggle quota 2>&1 || true)
+  line=$(echo "$q" | grep -iE "^[[:space:]]*${row}[[:space:]]" | head -1 || true)
+  [ -z "$line" ] && return 1
+  remaining=$(echo "$line" | awk '{print $3}' | tr -d 'h')
+  reset_t=$(echo "$line" | awk '{print $5}')
+  case "$remaining" in *[!0-9.]*|"") return 1 ;; esac
+  epoch=$(date -d "$reset_t" +%s 2>/dev/null || true)
+  [ -z "${epoch:-}" ] && return 1
+  now=$(date +%s)
+  delay=$(( epoch + 90 - now )); [ "$delay" -lt 0 ] && delay=0
+  budget=$(( SCRIPT_T0 + JOB_CAP_S - now - 300 )); [ "$budget" -lt 60 ] && budget=60
+  sleep_s=$delay
+  if awk -v r="$remaining" -v n="$need_h" 'BEGIN { exit !(r+0 >= n+0) }'; then
+    sleep_s=0                                   # quota fits a session → chain now
+  elif [ "$sleep_s" -eq 0 ]; then
+    sleep_s=600                                 # reset shown as past, still low → backoff
+  fi
+  [ "$sleep_s" -gt "$budget" ] && sleep_s=$budget
+  if [ "$sleep_s" -gt 0 ]; then
+    echo "::notice::quota ${row} ${remaining}h < ${need_h}h needed — auto-continue sleeping ${sleep_s}s (reset ${reset_t}, stage budget ${budget}s)"
+    sleep "$sleep_s"
+  fi
+  push_successor ".github/workflows/train.yml" \
+    "quota ${row} ${remaining}h, reset ${reset_t}"
+  return 0
+}
 
 # ---- free diagnostics (one compact line each) ----------------------------- #
 # 1) checkpoint inventory: proves whether /kaggle/working persisted across
@@ -129,13 +186,19 @@ else
   set -e
   echo "$PUSH_OUT"
   echo "::notice::push exit=${PUSH_CODE} → $(echo "$PUSH_OUT" | tr '\n' '|' | cut -c1-500)"
+  # quota refusal is checked BEFORE the exit-code bail-out: Kaggle may print
+  # the quota message with either exit code, and the auto-continue chain must
+  # own that case (bridge to the reset) instead of dying here.
+  if echo "$PUSH_OUT" | grep -qi "quota"; then
+    if quota_continue GPU 3.6; then
+      exit 0
+    fi
+    echo "::error::Quota exhausted → WAITING_RESET (weekly reset ~Sat 00:00 UTC)"
+    exit 3
+  fi
   if [ "$PUSH_CODE" -ne 0 ]; then
     echo "::error::kaggle kernels push failed for ${FULL} (exit ${PUSH_CODE}): $(echo "$PUSH_OUT" | head -5 | tr '\n' '|' | cut -c1-1500)"
     exit "$PUSH_CODE"
-  fi
-  if echo "$PUSH_OUT" | grep -qi "quota"; then
-    echo "::error::Quota exhausted → WAITING_RESET (weekly reset ~Sat 00:00 UTC)"
-    exit 3
   fi
 fi
 
@@ -191,6 +254,9 @@ case "$LOW" in
     } >> "$GITHUB_STEP_SUMMARY"
     emit_progress "$LOGS" notice "still training after ${POLL_MAX}min (${STATUS}) →"
     echo "::notice::re-run 'Train TROC-S' to continue monitoring — checkpoints persist in /kaggle/working and the next push resumes automatically."
+    push_successor ".github/workflows/train.yml" \
+      "watch continuation — session still training" \
+      || echo "::error::successor push failed — re-run Train TROC-S manually"
     exit 0 ;;
 esac
 
@@ -235,4 +301,7 @@ HB=$(echo "$LOGS" | grep -E "step=[0-9]+ loss=" | tail -3 || true)
   [ -n "$RESUME_LINE" ] && { echo; echo "resume: $RESUME_LINE"; }
   [ -n "$EDGE_LINE" ] && { echo; echo "edge: $EDGE_LINE"; }
   echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+# session complete → chain the next one autonomously (quota-aware; no-op
+# when the quota signal is unavailable, preserving the manual cadence)
+quota_continue GPU 3.6 || true
 echo "Training run complete."
