@@ -172,7 +172,8 @@ def test_refusal_and_pool_flip():
 def test_sample_text_masks_reserved_and_is_deterministic():
     """Generation deliverable: reserved rows never sampled, EOS-stop legal,
     identical seed → identical text (works cache-free for TROCTiny)."""
-    import torch
+    torch = pytest.importorskip(
+        "torch", reason="torch not installed (spikes run it on Kaggle)")
 
     mod = _load_train_module()
     from troc.model import TROCTiny, tiny_config
