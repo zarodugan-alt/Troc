@@ -37,6 +37,18 @@ echo "::notice::run_train v2 start — session ${SESSION_S}s, poll budget ${POLL
 # logs 180s. `timeout` exits 124 — callers treat that as failure, never hang.
 kt() { local t="$1"; shift; timeout "$t" "$@"; }
 
+# ---- free diagnostics (one compact line each) ----------------------------- #
+# 1) checkpoint inventory: proves whether /kaggle/working persisted across
+#    sessions (run 49904345982 restarted at step 0 despite run
+#    49854655313 completing 2000/2000 — resume state must be visible).
+# 2) TPU slot + quota: the troc1-tpu-001 request queued 2026-12-16; one
+#    line tells us whether it ever started and how much quota it burned.
+FILES_OUT=$(kt 60 kaggle kernels files "$FULL" 2>&1 | head -40 || true)
+echo "::notice::kernel files → $(echo "$FILES_OUT" | tr '\n' '|' | cut -c1-700)"
+TPU_STATUS=$(kt 60 kaggle kernels status "${KAGGLE_USERNAME}/troc1-tpu-001" 2>&1 || true)
+QUOTA_LINE=$(kt 60 kaggle quota 2>&1 | grep -iE "GPU|TPU" | head -4 | tr '\n' '|' || true)
+echo "::notice::tpu-slot → $(echo "$TPU_STATUS" | tr '\n' '|' | cut -c1-250) · quota → $(echo "$QUOTA_LINE" | cut -c1-350)"
+
 # ---- generate kernel-metadata.json: correct owner + attached corpus ------- #
 python3 - "$DIR" "$META_SRC" "$FULL" "$CORPUS_REF" <<'PY'
 import json, sys, pathlib
