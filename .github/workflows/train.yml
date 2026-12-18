@@ -22,6 +22,15 @@ on:
 permissions:
   contents: write
 
+# Serialize GPU runs: only one run executes at a time, newer arrivals cancel
+# PENDING predecessors (running ones are never cancelled). Without this, the
+# auto-continue's staggered successor pushes could race each other into
+# pushing a session while another push is starting one — a push during a
+# live session can kill it. Mirrors the TPU group (troc-train-tpu).
+concurrency:
+  group: troc-train-gpu
+  cancel-in-progress: false
+
 jobs:
   train:
     runs-on: ubuntu-latest
