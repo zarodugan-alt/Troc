@@ -201,10 +201,8 @@ if [ "$SKIP_PUSH" -eq 0 ]; then
   PREH=$(echo "$PREQ" | grep -iE "^[[:space:]]*${QUOTA_KEY}[[:space:]]" | head -1 \
     | awk '{print $3}' | tr -d 'h' || true)
   if [ -n "$PREH" ] && awk -v r="$PREH" -v n="$NEED_H" 'BEGIN { exit !(r+0 < n+0) }'; then
-    echo "::notice::pre-push quota ${PREH}h < ${NEED_H}h needed — bridging instead of pushing"
-    if quota_continue "$QUOTA_KEY" "$NEED_H"; then
-      exit 0
-    fi
+    echo "::notice::pre-push quota ${PREH}h < ${NEED_H}h needed — exiting clean; the hourly cron retries (reset 2026-12-19T00:00Z)"
+    exit 0
   fi
   echo "Pushing ${FULL} (${ACCEL}, session ${SESSION_S}s)…"
   set +e
@@ -224,13 +222,11 @@ if [ "$SKIP_PUSH" -eq 0 ]; then
   echo "$PUSH_OUT"
   echo "::notice::push exit=${PUSH_CODE} → $(echo "$PUSH_OUT" | tr '\n' '|' | cut -c1-500)"
   # quota refusal before the exit-code bail-out (either exit code carries the
-  # message; auto-continue owns the bridge-to-reset case).
+  # message). Exit clean — the hourly cron retries after the weekly reset
+  # (self-push abandoned: GITHUB_TOKEN cannot push, see HANDOFF.md).
   if echo "$PUSH_OUT" | grep -qi "quota"; then
-    if quota_continue "$QUOTA_KEY" "$NEED_H"; then
-      exit 0
-    fi
-    echo "::error::Quota exhausted → WAITING_RESET (weekly reset ~Sat 00:00 UTC)"
-    exit 3
+    echo "::notice::push refused on quota — hourly cron retries after the weekly reset (Sat 00:00 UTC)"
+    exit 0
   fi
   if [ "$PUSH_CODE" -ne 0 ]; then
     echo "::error::kaggle kernels push failed for ${FULL}: $(echo "$PUSH_OUT" | head -5 | tr '\n' '|')"
@@ -273,10 +269,7 @@ for i in $(seq 1 "$POLL_MAX"); do
         echo "::notice::still QUEUED after ${QMIN}min (TPU capacity queue?) — grace ${QUEUE_GRACE_MIN}min, quota untouched"
         ;; esac
       if [ "$QMIN" -gt "$QUEUE_GRACE_MIN" ]; then
-        echo "::notice::${FULL} never left QUEUE after ${QUEUE_GRACE_MIN}min — capacity wait continues via successor (NO quota consumed)"
-        push_successor ".github/workflows/train-tpu.yml" \
-          "TPU queue wait stage ${QMIN}min — still QUEUED" \
-          || { echo "::error::successor push failed — chain broken"; exit 1; }
+        echo "::notice::${FULL} never left QUEUE after ${QUEUE_GRACE_MIN}min — exiting clean; the hourly cron keeps waiting (NO quota consumed, request stays queued)"
         exit 0
       fi
       continue ;;
@@ -321,11 +314,8 @@ LOW=$(echo "$STATUS" | tr '[:upper:]' '[:lower:]')
 case "$LOW" in
   *complete*|*success*) ;;
   *running*|*queued*|*starting*|*processing*|*pending*)
-    # poll window over but the session/queue is alive → successor watcher
-    echo "::notice::${FULL} still '${STATUS}' at poll end — successor run queued"
-    push_successor ".github/workflows/train-tpu.yml" \
-      "poll window over — still ${STATUS}" \
-      || { echo "::error::successor push failed — chain broken"; exit 1; }
+    # poll window over but the session/queue is alive → hourly cron re-attaches
+    echo "::notice::${FULL} still '${STATUS}' at poll end — hourly cron run re-attaches"
     exit 0 ;;
   *) echo "::error::${FULL} unexpected '${STATUS}' after queue-grace + session window"; exit 1 ;;
 esac
@@ -365,6 +355,8 @@ HB=$(echo "$LOGS" | grep -E "step=[0-9]+ loss=" | tail -3 || true)
   [ -n "$RESUME_LINE" ] && { echo; echo "resume: $RESUME_LINE"; }
   [ -n "$EDGE_LINE" ] && { echo; echo "edge: $EDGE_LINE"; }
   echo '```'; } >> "$GITHUB_STEP_SUMMARY"
-# session complete → chain the next one autonomously (quota-aware)
-quota_continue "$QUOTA_KEY" "$NEED_H" || true
+# session complete → report quota; the next session starts on the next
+# hourly cron run (no self-push: GITHUB_TOKEN cannot push to this repo)
+QUOTA_TAIL=$(kt 60 kaggle quota 2>&1 | grep -iE "^[[:space:]]*${QUOTA_KEY}[[:space:]]" | head -1 || true)
+echo "::notice::post-session quota → ${QUOTA_TAIL:-unknown} — next session starts on the next hourly cron"
 echo "Training run complete."

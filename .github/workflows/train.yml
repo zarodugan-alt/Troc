@@ -10,6 +10,13 @@ name: Train TROC-S
 
 on:
   workflow_dispatch:
+  # Hourly heartbeat: GitHub schedules ONLY run from the default branch, so
+  # this fires after the branch merges to main. Each run does ONE unit of
+  # work (watch a live session / push a session if quota allows / notice a
+  # quota or TPU-capacity wait) and exits — no self-push chains (the
+  # GITHUB_TOKEN cannot push to this repo; see HANDOFF.md).
+  schedule:
+    - cron: '7 * * * *'
   push:
     branches: [main, "arena/**"]
     paths:

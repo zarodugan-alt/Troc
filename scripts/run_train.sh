@@ -199,10 +199,8 @@ else
   PREH=$(echo "$PREQ" | grep -iE "^[[:space:]]*GPU[[:space:]]" | head -1 \
     | awk '{print $3}' | tr -d 'h' || true)
   if [ -n "$PREH" ] && awk -v r="$PREH" -v n=3.6 'BEGIN { exit !(r+0 < n+0) }'; then
-    echo "::notice::pre-push quota ${PREH}h < 3.6h needed — bridging instead of pushing"
-    if quota_continue GPU 3.6; then
-      exit 0
-    fi
+    echo "::notice::pre-push quota ${PREH}h < 3.6h needed — exiting clean; the hourly cron retries (reset 2026-12-19T00:00Z)"
+    exit 0
   fi
   echo "Pushing ${FULL} (T4, session ${SESSION_S}s)…"
   set +e
@@ -212,14 +210,12 @@ else
   echo "$PUSH_OUT"
   echo "::notice::push exit=${PUSH_CODE} → $(echo "$PUSH_OUT" | tr '\n' '|' | cut -c1-500)"
   # quota refusal is checked BEFORE the exit-code bail-out: Kaggle may print
-  # the quota message with either exit code, and the auto-continue chain must
-  # own that case (bridge to the reset) instead of dying here.
+  # the quota message with either exit code. Exit clean — the hourly cron
+  # retries after the weekly reset (self-push was abandoned: GITHUB_TOKEN
+  # cannot push to this repo, see HANDOFF.md).
   if echo "$PUSH_OUT" | grep -qi "quota"; then
-    if quota_continue GPU 3.6; then
-      exit 0
-    fi
-    echo "::error::Quota exhausted → WAITING_RESET (weekly reset ~Sat 00:00 UTC)"
-    exit 3
+    echo "::notice::push refused on quota — hourly cron retries after the weekly reset (Sat 00:00 UTC)"
+    exit 0
   fi
   if [ "$PUSH_CODE" -ne 0 ]; then
     echo "::error::kaggle kernels push failed for ${FULL} (exit ${PUSH_CODE}): $(echo "$PUSH_OUT" | head -5 | tr '\n' '|' | cut -c1-1500)"
@@ -278,10 +274,7 @@ case "$LOW" in
       echo '```'; echo "$LOGS" | tail -80; echo '```'
     } >> "$GITHUB_STEP_SUMMARY"
     emit_progress "$LOGS" notice "still training after ${POLL_MAX}min (${STATUS}) →"
-    echo "::notice::re-run 'Train TROC-S' to continue monitoring — checkpoints persist in /kaggle/working and the next push resumes automatically."
-    push_successor ".github/workflows/train.yml" \
-      "watch continuation — session still training" \
-      || echo "::error::successor push failed — re-run Train TROC-S manually"
+    echo "::notice::still training — the hourly cron run re-attaches and catches the session end (checkpoints persist in /kaggle/working)."
     exit 0 ;;
 esac
 
@@ -329,7 +322,8 @@ HB=$(echo "$LOGS" | grep -E "step=[0-9]+ loss=" | tail -3 || true)
   [ -n "$RESUME_LINE" ] && { echo; echo "resume: $RESUME_LINE"; }
   [ -n "$EDGE_LINE" ] && { echo; echo "edge: $EDGE_LINE"; }
   echo '```'; } >> "$GITHUB_STEP_SUMMARY"
-# session complete → chain the next one autonomously (quota-aware; no-op
-# when the quota signal is unavailable, preserving the manual cadence)
-quota_continue GPU 3.6 || true
+# session complete → report quota; the next session starts on the next
+# hourly cron run (or any push) — no self-push (GITHUB_TOKEN cannot push).
+QUOTA_TAIL=$(kt 60 kaggle quota 2>&1 | grep -iE '^[[:space:]]*GPU[[:space:]]' | head -1 || true)
+echo "::notice::post-session quota → ${QUOTA_TAIL:-unknown} — next session starts on the next hourly cron"
 echo "Training run complete."

@@ -22,6 +22,12 @@ on:
         default: "10800"
         required: false
         type: string
+  # Hourly heartbeat (default branch only, after merge to main): each run
+  # waits out one queue-grace stage or watches one session, then exits —
+  # the next cron re-attaches. Replaces the self-push successor chain
+  # (GITHUB_TOKEN cannot push to this repo; see HANDOFF.md).
+  schedule:
+    - cron: '23 * * * *'
   # Self-trigger (same pattern as kaggle-smoke.yml): the sandbox's GitHub
   # integration token cannot create workflow_dispatch events (403), so a
   # push that TOUCHES this file starts the run. Narrow paths = quota stays
