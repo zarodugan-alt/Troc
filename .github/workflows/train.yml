@@ -9,13 +9,33 @@ name: Train TROC-S
 # quota cadence: GPU → TPU → WAITING_RESET → user re-triggers.
 
 on:
-  # Dispatch-only by design: a push touching kernels/train/** must NEVER
-  # auto-burn GPU quota. Quota is spent only via explicit dispatch
-  # (see train-tpu.yml for the TPU pool — also dispatch-only).
   workflow_dispatch:
+  # Hourly heartbeat: GitHub schedules ONLY run from the default branch, so
+  # this fires after the branch merges to main. Each run does ONE unit of
+  # work (watch a live session / push a session if quota allows / notice a
+  # quota or TPU-capacity wait) and exits — no self-push chains (the
+  # GITHUB_TOKEN cannot push to this repo; see HANDOFF.md).
+  schedule:
+    - cron: '7 * * * *'
+  push:
+    branches: [main, "arena/**"]
+    paths:
+      - .github/workflows/train.yml
+      - kernels/train/**
+      - scripts/run_train.sh
 
+# run_train.sh's auto-continue pushes successor commits (quota-reset bridging
+# + watch/session chaining) — the job needs write on contents for that.
+permissions:
+  contents: write
+
+# Serialize GPU runs: only one run executes at a time, newer arrivals cancel
+# PENDING predecessors (running ones are never cancelled). Without this, the
+# auto-continue's staggered successor pushes could race each other into
+# pushing a session while another push is starting one — a push during a
+# live session can kill it. Mirrors the TPU group (troc-train-tpu).
 concurrency:
-  group: troc-train
+  group: troc-train-gpu
   cancel-in-progress: false
 
 jobs:
@@ -112,7 +132,13 @@ jobs:
           KAGGLE_KEY: ${{ secrets.KAGGLE_KEY }}
           # trainer knobs (workflow_dispatch can override via repository vars)
           TROC_MAX_STEPS: ${{ vars.TROC_MAX_STEPS || '2000' }}
+          # 5000 ≈ 8.4h/session at ~664 tok/s — ends by PLAN (clean output
+          # commit) inside the 10.3h GPU quota remainder before the
+          # 2026-12-19T00:00Z reset; a quota mid-session kill could lose
+          # uncommitted checkpoints. 6500 (≈11h) fits the 12h session cap
+          # but not the quota — bump back after the reset if desired.
+          TROC_STEPS_PER_SESSION: ${{ vars.TROC_STEPS_PER_SESSION || '5000' }}
           TROC_SEQ: ${{ vars.TROC_SEQ || '2048' }}
           TROC_BATCH: ${{ vars.TROC_BATCH || '1' }}
           TROC_CKPT_EVERY: ${{ vars.TROC_CKPT_EVERY || '100' }}
-        run: bash scripts/run_train.sh "${{ github.event.inputs.session_seconds || '10800' }}"
+        run: bash scripts/run_train.sh "${{ github.event.inputs.session_seconds || '43200' }}"

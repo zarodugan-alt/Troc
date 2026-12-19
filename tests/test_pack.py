@@ -167,3 +167,43 @@ def test_refusal_and_pool_flip():
     assert mod.flip_pool("RUNNING_GPU") == "RUNNING_TPU"
     assert mod.flip_pool("RUNNING_TPU") == "WAITING_RESET"
     assert mod.flip_pool("WAITING_RESET") == "WAITING_RESET"
+
+
+def test_sample_text_masks_reserved_and_is_deterministic():
+    """Generation deliverable: reserved rows never sampled, EOS-stop legal,
+    identical seed → identical text (works cache-free for TROCTiny)."""
+    torch = pytest.importorskip(
+        "torch", reason="torch not installed (spikes run it on Kaggle)")
+
+    mod = _load_train_module()
+    from troc.model import TROCTiny, tiny_config
+
+    torch.manual_seed(0)
+    m = TROCTiny(tiny_config(vocab_size=600)).eval()
+    dev = torch.device("cpu")
+    prompt = [512, 513, 514]
+
+    noamp = lambda: mod._NoAmp()             # amp_ctx is a FACTORY
+    got1 = mod.sample_text(m, prompt, dev, noamp,
+                           max_new=16, temperature=0.8, seed=7)
+    got2 = mod.sample_text(m, prompt, dev, noamp,
+                           max_new=16, temperature=0.8, seed=7)
+    assert got1 == got2                      # deterministic under seed
+    assert 0 <= len(got1) <= 16              # EOS may stop early
+    assert all(512 <= i < 600 for i in got1) # reserved rows masked
+    assert m.training is False               # was eval → stays eval
+
+
+def test_restore_prior_output_is_noop_off_kaggle(monkeypatch):
+    """No /kaggle → return before touching subprocess (local/CI safety)."""
+    import subprocess
+    if Path("/kaggle").exists():
+        pytest.skip("host unexpectedly has /kaggle")
+    mod = _load_train_module()
+    monkeypatch.setattr(mod, "TROC_KERNEL_SLUG", "user/kernel")
+
+    def _boom(*a, **k):
+        raise AssertionError("subprocess must not run off-Kaggle")
+
+    monkeypatch.setattr(subprocess, "run", _boom)
+    assert mod._restore_prior_output() is None

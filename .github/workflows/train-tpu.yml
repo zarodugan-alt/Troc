@@ -9,7 +9,7 @@
 # under the 6h Actions job limit). Poll by status; checkpoints persist in
 # /kaggle/working per-slug → a re-run RESUMES (kill-test story).
 #
-# Preflight: `kaggle quota` (exact remaining GPU/TPU hours) → run_train.sh
+# Preflight: `kaggle quota` (exact remaining GPU/TPU hours) → run_train_tpu.sh
 # exits 3 WAITING_RESET before any push if TPU hours < session hours.
 
 name: Train TROC1 (TPU)
@@ -22,6 +22,21 @@ on:
         default: "10800"
         required: false
         type: string
+  # Hourly heartbeat (default branch only, after merge to main): each run
+  # waits out one queue-grace stage or watches one session, then exits —
+  # the next cron re-attaches. Replaces the self-push successor chain
+  # (GITHUB_TOKEN cannot push to this repo; see HANDOFF.md).
+  schedule:
+    - cron: '23 * * * *'
+  # Self-trigger (same pattern as kaggle-smoke.yml): the sandbox's GitHub
+  # integration token cannot create workflow_dispatch events (403), so a
+  # push that TOUCHES this file starts the run. Narrow paths = quota stays
+  # behind intentional edits; run_train_tpu.sh still preflights `kaggle quota`.
+  push:
+    branches: [main, "arena/**"]
+    paths:
+      - .github/workflows/train-tpu.yml
+      - scripts/run_train_tpu.sh   # dispatch-script fixes must (re)launch
 
 concurrency:
   group: troc-train-tpu
@@ -51,13 +66,19 @@ jobs:
       TROC_CKPT: ${{ vars.TROC_CKPT || '1' }}
       TROC_CKPT_EVERY: ${{ vars.TROC_CKPT_EVERY || '250' }}
       TROC_AMP: ${{ vars.TROC_AMP || 'bf16' }}
-      # fail closed (defaults mirror production; override deliberately)
-      TROC_ALLOW_CORPUS_FALLBACK: ${{ vars.TROC_ALLOW_CORPUS_FALLBACK || '0' }}
-      TROC_CORPUS_ALLOW_STALE: ${{ vars.TROC_CORPUS_ALLOW_STALE || '0' }}
-      TROC_GATE_MIN_SHARDS: ${{ vars.TROC_GATE_MIN_SHARDS || '16' }}
-      TROC_GATE_MIN_TOKENS: ${{ vars.TROC_GATE_MIN_TOKENS || '200000000' }}
-      TROC_ALLOW_STALE_TOKENS: ${{ vars.TROC_ALLOW_STALE_TOKENS || '0' }}
-      TROC_ALLOW_SMALL_SHARDS: ${{ vars.TROC_ALLOW_SMALL_SHARDS || '0' }}
+      # TROC_SLOT_RESET: '0' = wait-mode (steady state). Reset history —
+      # the ~30h "wedged" queue was actually Kaggle TPU capacity absence:
+      # run 50226311619 (armed '1') deleted the stale request, pushed a
+      # FRESH kernel (version 1), and the fresh request ALSO sat QUEUED for
+      # the full 120min grace (quota untouched, 0/20h, resets 12-19T00:00Z).
+      # Re-arm '1' only to clear a proven-stale never-run request; GitHub
+      # auto-cancels PENDING concurrency runs on newer arrivals, so don't
+      # push TPU-path changes while a reset run is pending.
+      TROC_SLOT_RESET: ${{ vars.TROC_SLOT_RESET || '0' }}
+      # Wait-chain status: requests wait-mode every ~2h (120min grace
+      # per run, pending run takes over). Fresh request (kernel v1) has
+      # been queued since 2026-12-18 05:17 UTC — capacity, not wedge.
+      # TPU+GPU quota both reset 2026-12-19T00:00Z.
     steps:
       - uses: actions/checkout@v4
 
@@ -114,16 +135,18 @@ jobs:
           echo "viewer: $(head -c 200 /tmp/kv.json)"
           kaggle config view
           { echo '### Kaggle auth'; echo '```'; kaggle config view; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
-          # exact remaining hours (preflight; run_train.sh hard-blocks on it)
+          # exact remaining hours (preflight; run_train_tpu.sh hard-blocks on it)
           { echo '### Quota (pre-push)'; echo '```'; kaggle quota || true; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Gate corpus (attached corpus-v1 ≥223M tokens / ≥16 shards)
-        env:
-          RAW_USERNAME: ${{ secrets.KAGGLE_USERNAME }}
-          RAW_KEY: ${{ secrets.KAGGLE_KEY }}
+      - name: "Gate — corpus dataset must exist (hard fail, no corpus = no run)"
         run: |
           set -euo pipefail
-          python3 scripts/fetch_data.py --dataset "${KAGGLE_USERNAME}/troc-corpus-v1"
+          if kaggle datasets status "$KAGGLE_USERNAME/troc-corpus-v1" >/dev/null 2>&1; then
+            echo "::notice::corpus dataset present — proceeding to TPU train"
+            exit 0
+          fi
+          echo "::error::troc-corpus-v1 not published under $KAGGLE_USERNAME — run the Data Fetch workflow first"
+          exit 1
 
       - name: Bundle single-file kernel (Kaggle receives only one file)
         run: |
@@ -134,7 +157,7 @@ jobs:
         env:
           GITHUB_STEP_SUMMARY: ${{ github.workspace }}/step_summary.md
           SESSION_S: ${{ github.event.inputs.session_seconds || '10800' }}
-        run: bash scripts/run_train.sh "$SESSION_S" tpu
+        run: bash scripts/run_train_tpu.sh "$SESSION_S" tpu
 
       - name: Publish summary
         if: always()

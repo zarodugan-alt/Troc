@@ -1,7 +1,14 @@
-# Evaluation suite — plan (Phase 1 fills in harness)
+# Evaluation suite
 
-Every metric below is tracked per cycle by the teacher; regressions block the
-next gate (ARCH §6, §13-F2).
+**Implemented (Phase 2):**
+- `evals/ppl.py` — per-language held-out ppl from `eval/` shards
+  (corpus v1.1 post-dedup split; eval tokens never enter `pack_manifest.json`)
+- `evals/needle.py` — perplexity-edition needle-in-haystack: recovery =
+  control_nll − context_nll per depth; recall-rate gate > 90%
+- In-trainer `EVAL_PPL_JSON` at session start + end (checkpoints can't cross
+  Kaggle kernels, so the trainer itself reports held-out ppl every session)
+
+Plan below; teacher tracks every metric per cycle (ARCH §6, §13-F2).
 
 ## Pretrain/quality
 | Metric | Slice | Gate |

@@ -30,8 +30,8 @@ Design principles:
 | Constraint | Value |
 |---|---|
 | Kaggle GPU quota | ~30 h/week (2× Tesla T4 16 GB, 29 GB RAM, max 12 h/session) |
-| Kaggle TPU quota | ~20 h/week (TPU v5e-8 since 2026 — v3-8 retired; CLI `--accelerator TpuV5E8`, 16 GB HBM/chip, max 9 h/session) |
-| Quota reporting | `kaggle quota` (CLI) reports exact used/remaining/total hours per accelerator — run_train.sh preflights before push; refusal parsing kept as fallback |
+| Kaggle TPU quota | ~20 h/week (TPU v3-8, ~64 GB HBM, 330 GB RAM host, max 9 h/session) |
+| Quota reporting | API does **not** report remaining quota — detect by refusal parsing |
 | Actions limits | 6 h/job → async push + poll pattern, `concurrency` guard |
 | Kaggle disk | 20 GB `/kaggle/working` → state lives in versioned Kaggle *Datasets* |
 | T4 hardware traps | Turing sm75: **no bf16, no FlashAttention-2** → fp16+GradScaler, xformers/SDPA |

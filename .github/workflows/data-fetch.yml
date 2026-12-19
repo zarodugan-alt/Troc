@@ -168,4 +168,5 @@ jobs:
             data/corpus/reports/**
             data/corpus/pack_manifest.json
             data/corpus/license_manifest.jsonl
+            data/corpus/eval/manifest.json
           if-no-files-found: warn

@@ -3,31 +3,24 @@
 
 Safety machinery (proven in Phase 0, unchanged):
   * backend detection (cuda x2 / tpu / cpu)
-  * quota-refusal parsing (`kaggle quota` reports exact hours; refusal
-    parsing kept as fallback for older CLIs)
+  * quota-refusal parsing (Kaggle API never reports remaining quota)
   * atomic checkpoints + resume-with-offset (meta-last commit protocol)
   * metric heartbeat every 10 min (teacher reads partial runs)
   * WSD step bookkeeping
 
 Training loop (new):
   * packed uint16 shards from the attached troc-corpus-v1 dataset
-  * deterministic per-step batch sampling (seed+step+rank) → identical
-    resume; TPU = one replicated model per device, per-rank data streams,
-    mean-reduced grads (torch_xla), rank-0-only writers
-  * TROC-S (264.8M) / TROC-TINY (tests) / TROC1-mid (~372M, TPU) via
-    TROC_CONFIG
+  * deterministic per-step batch sampling (seed+step) → identical resume
+  * TROC-S (264.8M) or TROC-TINY (tests) via TROC_CONFIG
   * AdamW + WSD schedule (spike-verified defaults), bf16 autocast, grad clip
-  * model-side z-loss already folded into loss by TROCTiny / TROC1
+  * model-side z-loss already folded into loss by TROCTiny
 
 Env:
   TROC_DATA      corpus dir containing pack_manifest.json + shards/
                  (default: /kaggle/input/troc-corpus-v1)
-  TROC_CONFIG    troc_s (default) | tiny | troc1
+  TROC_CONFIG    troc_s (default) | tiny
   TROC_MAX_STEPS planned total for WSD decay (default 2000)
   TROC_SEQ / TROC_BATCH   sequence length / batch size (defaults 2048 / 2)
-                 (TROC_BATCH is PER-RANK on TPU: global = TPU cores × batch)
-  TROC_AMP       bf16 (default) | fp16 (CUDA only) | off
-  TROC_TPUSINGLE 1 = run one process even on a TPU VM (debug)
 
 Outputs: checkpoints under WORK/checkpoints, heartbeat.json, run_state.json,
 train_metrics.json (loss curve + throughput) — all in /kaggle/working.
@@ -49,6 +42,11 @@ CKPT_ROOT = WORK / "checkpoints"
 HEARTBEAT = WORK / "heartbeat.json"
 STATE_FILE = WORK / "run_state.json"
 METRICS_FILE = WORK / "train_metrics.json"
+# Slug of THIS kernel, stamped into the bundle by run_train*.sh. Kaggle gives
+# every session an EMPTY /kaggle/working, so resuming across sessions needs
+# the previous session's committed OUTPUT pulled back in — see
+# _restore_prior_output(). "" (unbundled spike runs) = pull disabled.
+TROC_KERNEL_SLUG = ""
 
 HEARTBEAT_INTERVAL_S = 600                    # 10 minutes (ARCH §8)
 REFUSAL_PATTERNS = [
@@ -68,6 +66,7 @@ MAX_STEPS = int(os.environ.get("TROC_MAX_STEPS", "2000"))
 WARMUP = int(os.environ.get("TROC_WARMUP", "200"))
 BASE_LR = float(os.environ.get("TROC_LR", "3e-4"))
 CKPT_EVERY = int(os.environ.get("TROC_CKPT_EVERY", "100"))
+STEPS_PER_SESSION = int(os.environ.get("TROC_STEPS_PER_SESSION", "6500"))
 LOG_EVERY = int(os.environ.get("TROC_LOG_EVERY", "10"))
 SEED = int(os.environ.get("TROC_SEED", "13"))
 
@@ -87,7 +86,7 @@ def detect_backend() -> str:
     if os.environ.get("KAGGLE_RUNTIME_TYPE", "").upper().startswith("TPU") or Path(
         "/dev/accel"
     ).exists():
-        return "tpu"      # v3-8 retired → Kaggle serves TpuV5E8; label stays generic
+        return "tpu"      # v3-8 retired → Kaggle serves TpuV5E8; label generic
     return "cpu"
 
 
@@ -130,14 +129,22 @@ def write_state(st: dict) -> None:
 # data: packed uint16 shards → deterministic batches
 # --------------------------------------------------------------------------- #
 def _unpack_zips(d: Path) -> None:
-    """Kaggle delivers dataset subdirectories as zip archives — unpack once."""
+    """Kaggle delivers dataset subdirectories as zip archives — unpack once.
+
+    Recursive: eval/<lang> may itself arrive as nested zips.
+    """
     import zipfile
 
-    for z in d.glob("*.zip"):
-        target = d / z.stem
-        if not target.exists():
-            print(f"[data] unpacking {z.name} → {target.name}/")
+    changed = True
+    while changed:
+        changed = False
+        for z in d.rglob("*.zip"):
+            target = z.with_suffix("")
+            if target.exists():
+                continue
+            print(f"[data] unpacking {z.relative_to(d)} → {target.name}/")
             zipfile.ZipFile(z).extractall(target)
+            changed = True
 
 
 def find_data_dir() -> Path:
@@ -204,15 +211,19 @@ class ShardPool:
         return self._maps[name]
 
     def batch(self, step: int, rank: int = 0) -> tuple[list[int], list[int]]:
-        """input_ids/targets for one step — pure function of (seed, step, rank).
+        """input_ids/targets — pure function of (seed, step, rank).
 
-        Each TPU replica draws its own deterministic stream, so the global
-        batch (world × BATCH rows) is reproducible across resumes.
+        rank 0 keeps the legacy stream (SEED*1_000_003+step) so checkpoints
+        trained before the TPU upgrade resume on identical data; other TPU
+        replicas derive independent deterministic streams.
         """
         import bisect
         import numpy as np
 
-        rng = np.random.default_rng([SEED, step, rank])
+        if rank == 0:
+            rng = np.random.default_rng(SEED * 1_000_003 + step)
+        else:
+            rng = np.random.default_rng([SEED, step, rank])
         xs: list[list[int]] = []
         for _ in range(BATCH):
             off = int(rng.integers(0, max(1, self.total_tokens - SEQ - 1)))
@@ -228,6 +239,82 @@ class ShardPool:
         inputs = [row[:-1] for row in xs]
         targets = [row[1:] for row in xs]
         return inputs, targets
+
+
+def eval_heldout(model, data_dir: Path, seq: int, max_tokens: int = 200_000) -> dict:
+    """Per-language held-out ppl from eval/manifest.json (corpus v1.1+).
+
+    Eval shards never appear in pack_manifest.json, so these tokens were
+    never trained on. Cheap forward-only pass — run at session start (state
+    of the resumed checkpoint) and at completion.
+    """
+    import math
+
+    import numpy as np
+    import torch
+
+    man_path = data_dir / "eval" / "manifest.json"
+    if not man_path.is_file():
+        # Kaggle zips subdirs; depending on layout the manifest can land at
+        # eval/manifest.json OR eval/eval/manifest.json — search for it.
+        cands = [p for p in data_dir.rglob("manifest.json")
+                 if p.name == "manifest.json"]
+        if not cands:
+            contents = ([p.name for p in sorted(data_dir.iterdir())][:12]
+                        if data_dir.is_dir() else "<missing dir>")
+            print(f"EVAL_SKIP: no eval/manifest.json under {data_dir} "
+                  f"(contents: {contents})", flush=True)
+            return {}
+        man_path = cands[0]
+    base = man_path.parent
+    print(f"[eval] manifest at {man_path}", flush=True)
+    man = json.loads(man_path.read_text())
+    device = next(model.parameters()).device
+    was_training = model.training
+    model.eval()
+    out: dict = {}
+    with torch.no_grad():
+        for e in man["shards"]:
+            total_nll, total_tok = 0.0, 0
+            paths = sorted((base / e["shards_dir"]).glob("*.bin"))
+            for p in paths:
+                if total_tok >= max_tokens:
+                    break
+                arr = np.memmap(p, dtype=np.dtype(man["dtype"]), mode="r")
+                n = (len(arr) // seq) * seq
+                if n < seq:
+                    continue
+                blocks = arr[:n].reshape(-1, seq)
+                for i in range(0, len(blocks), 8):
+                    if total_tok >= max_tokens:
+                        break
+                    x = torch.from_numpy(
+                        np.asarray(blocks[i: i + 8], dtype="int64")
+                    ).to(device)
+                    loss = model(x, targets=x)["loss"]
+                    n_tok = x.shape[0] * (seq - 1)
+                    total_nll += float(loss) * n_tok
+                    total_tok += n_tok
+            if total_tok:
+                nll = total_nll / total_tok
+                out[e["lang"]] = {
+                    "tokens": total_tok,
+                    "nll": round(nll, 5),
+                    "ppl": round(math.exp(min(nll, 50.0)), 3),
+                }
+    if was_training:
+        model.train()
+    return out
+
+
+def _emit_eval(tag: str, step: int, held: dict) -> None:
+    if held:
+        brief = " ".join(f"{k}={v['ppl']}" for k, v in sorted(held.items()))
+        payload = json.dumps(
+            {"when": tag, "step": step, "langs": held, "brief": brief},
+            separators=(",", ":"),
+        )
+        print(f"EVAL_PPL_JSON:{payload}", flush=True)
 
 
 # --------------------------------------------------------------------------- #
@@ -249,6 +336,15 @@ def wsd_lr(step: int, warmup: int, total: int, base_lr: float,
 # --------------------------------------------------------------------------- #
 # main
 # --------------------------------------------------------------------------- #
+def plan_total_steps(step0: int, max_steps: int, per_session: int) -> int:
+    """Auto-continue: once a resume starts AT/BEYOND the old total, extend the
+    plan by another session-sized chunk. Keeps WSD decay always ahead of the
+    current step (no mid-decade re-entry, no LR jump on continuation runs)."""
+    if per_session > 0 and step0 >= max_steps:
+        return step0 + per_session
+    return max_steps
+
+
 def build_config(pool_vocab: int):
     from troc.model import tiny_config, troc_s_config
 
@@ -265,7 +361,7 @@ def build_config(pool_vocab: int):
 
 
 def build_model(cfg):
-    """TROC1 for TROC_CONFIG=troc1 (MLA/MTP/…), else the TROCTiny reference."""
+    """TROC1 for TROC_CONFIG=troc1 (MLA/MTP/MoE), else the TROCTiny dense."""
     if os.environ.get("TROC_CONFIG", "troc_s") == "troc1":
         from troc.backbone import TROC1
         return TROC1(cfg)
@@ -289,7 +385,7 @@ def _to_cpu(o):
 
 
 class _NoAmp:
-    """null-context for backends without autocast (name unique vs bundle)."""
+    """No-op autocast context (name unique vs bundled troc modules)."""
 
     def __enter__(self):
         return None
@@ -298,24 +394,67 @@ class _NoAmp:
         return False
 
 
+def sample_text(model, prompt_ids: list[int], device, amp_ctx,
+                max_new: int = 80, temperature: float = 0.8,
+                seed: int = SEED) -> list[int]:
+    """Sample a continuation from `prompt_ids` (deliverable: generated text).
+
+    Cache-free full re-forward each step — works for TROCTiny and TROC1
+    alike, on CPU/CUDA/TPU. Reserved rows (< RESERVED) are never sampled;
+    EOS_ID stays available as the stop token. Deterministic under `seed`.
+    """
+    import torch
+
+    from troc.config import EOS_ID, RESERVED
+
+    was_training = model.training
+    model.eval()
+    gen: list[int] = []
+    g = torch.Generator(device="cpu")
+    g.manual_seed(int(seed))
+    with torch.no_grad():
+        seq = list(prompt_ids)
+        for _ in range(max_new):
+            x = torch.tensor([seq], dtype=torch.long, device=device)
+            with amp_ctx():
+                logits = model(x)["logits"][0, -1].float()   # (V,)
+            raw = logits.clone()
+            logits[:RESERVED] = -float("inf")     # no reserved specials
+            logits[EOS_ID] = raw[EOS_ID]          # …except EOS as stop
+            if temperature and temperature > 0:
+                probs = torch.softmax(logits / temperature, dim=-1)
+                nid = int(torch.multinomial(probs.cpu(), 1,
+                                            generator=g).item())
+            else:
+                nid = int(torch.argmax(logits).item())
+            if nid == EOS_ID:
+                break
+            gen.append(nid)
+            seq.append(nid)
+    if was_training:
+        model.train()
+    return gen
+
+
 def train_loop(backend: str, rank: int = 0) -> int:
     """The actual training loop — runs on CPU/CUDA directly, and once per
     XLA device when spawned by main() on a TPU VM.
 
-    TPU specifics (verified against torch_xla 2.9):
+    TPU specifics (torch_xla 2.9, verified against its source):
       * model replicated on every device; ShardPool.batch(step, rank) gives
-        each replica a deterministic stream → reproducible global batch;
+        each replica a deterministic stream (rank 0 = legacy stream);
       * grads mean-reduced across replicas BEFORE clipping (zero-filled for
-        locally-unused params so every rank reduces the SAME list);
+        locally-unused params so every rank all_reduces the SAME list);
       * bf16 autocast via torch_xla.amp (TPU supports bf16 only);
-      * heartbeat/state/checkpoints written by rank 0 only; XLA tensors go
-        through xm.save() (CPU copy) before torch.save's protocol.
+      * heartbeat/state/checkpoints/eval written by rank 0 only; XLA
+        tensors go through xm.save() (CPU copy) before the meta-last
+        commit protocol.
     """
+    global MAX_STEPS
     import torch
 
     from troc.checkpoint import (
         CheckpointMeta,
-        atomic_write_json,
         load_state,
         recover,
         save_checkpoint,
@@ -345,7 +484,7 @@ def train_loop(backend: str, rank: int = 0) -> int:
     if is_tpu:
         st["pool"] = "RUNNING_TPU"
     data_dir = find_data_dir()
-    pool = ShardPool(data_dir)          # raises if pack_manifest.json missing
+    pool = ShardPool(data_dir)
     cfg = build_config(pool.vocab_size)
     if rank == 0:
         print(f"[data] {data_dir} · {pool.total_tokens} tokens · "
@@ -354,8 +493,7 @@ def train_loop(backend: str, rank: int = 0) -> int:
               f"backend={backend} seq={SEQ} batch={BATCH} "
               f"world={world} global_batch={BATCH * world}")
 
-    if rank == 0:
-        sweep_stale_tmp(CKPT_ROOT)
+    sweep_stale_tmp(CKPT_ROOT)
 
     model = build_model(cfg)
     model.grad_checkpoint = os.environ.get("TROC_CKPT", "1") != "0"
@@ -366,7 +504,8 @@ def train_loop(backend: str, rank: int = 0) -> int:
     else:
         model = model.to(device)
     if rank == 0:
-        print(f"[model] device={device.type} grad_ckpt={model.grad_checkpoint} "
+        print(f"[model] device={device.type} "
+              f"grad_ckpt={model.grad_checkpoint} "
               f"params={sum(p.numel() for p in model.parameters()):,}")
     opt = torch.optim.AdamW(model.parameters(), lr=BASE_LR,
                             betas=(0.9, 0.95), weight_decay=0.1)
@@ -390,6 +529,19 @@ def train_loop(backend: str, rank: int = 0) -> int:
     elif rank == 0:
         print("[resume] no checkpoint — starting fresh")
 
+    MAX_STEPS = plan_total_steps(step0, MAX_STEPS, STEPS_PER_SESSION)
+    if step0 and rank == 0:
+        print(f"[plan] resume step={step0} → training on to {MAX_STEPS} "
+              f"(+{STEPS_PER_SESSION}/session)", flush=True)
+
+    # held-out ppl of whatever weights we have RIGHT NOW (random-init on a
+    # fresh run = baseline; resumed = state after the last session).
+    # Rank 0 only — eval must not desync replica bookkeeping.
+    held_start: dict = {}
+    if rank == 0:
+        held_start = eval_heldout(model, data_dir, SEQ)
+        _emit_eval("start", step0, held_start)
+
     use_amp = (backend.startswith("cuda")
                and os.environ.get("TROC_AMP", "bf16") != "off")
     amp_dtype = (torch.bfloat16
@@ -402,7 +554,7 @@ def train_loop(backend: str, rank: int = 0) -> int:
                 # TPU autocast asserts dtype=bfloat16 — fp16 unsupported.
                 return xla_amp.autocast(device, dtype=torch.bfloat16)
             return _NoAmp()
-        # enabled=False is a no-op on CPU (matches pre-TPU behaviour)
+        # enabled=False is a no-op on CPU (pre-TPU behaviour preserved)
         return torch.autocast("cuda", dtype=amp_dtype, enabled=use_amp)
 
     loss_history: list[list[float]] = []
@@ -418,8 +570,10 @@ def train_loop(backend: str, rank: int = 0) -> int:
         for g in opt.param_groups:
             g["lr"] = lr
 
-        # targets == input_ids: models shift inside forward (ARCH §7
-        # next-token) — a pre-shifted pair trains on t+2. NEVER reintroduce.
+        # Model contract (HF-style): targets are ALIGNED with inputs and
+        # the model applies the shift itself (logits[:-1] vs targets[1:]).
+        # Passing a pre-shifted y here would DOUBLE-shift the labels.
+        # Per-rank streams: global batch = world × BATCH rows.
         inputs, _targets = pool.batch(step, rank=rank)
         x = torch.tensor(inputs, dtype=torch.long)
         if device.type in ("cuda", "xla"):
@@ -457,7 +611,7 @@ def train_loop(backend: str, rank: int = 0) -> int:
                 dt = time.time() - t_start
                 tok_s = (st["tokens_seen"] - tokens_start) / max(dt, 1e-9)
                 mem = (torch.cuda.max_memory_allocated() / 1e9
-                       if device.type == "cuda" else 0.0)
+                       if torch.cuda.is_available() else 0.0)
                 print(f"step={step} loss={lv:.4f} lr={lr:.2e} "
                       f"tok/s={tok_s:.0f} vram={mem:.2f}GB", flush=True)
 
@@ -486,6 +640,7 @@ def train_loop(backend: str, rank: int = 0) -> int:
                     save_checkpoint(ckpt_path, cmeta, state=None)
                 else:
                     save_checkpoint(ckpt_path, cmeta, state=state)
+                # prune old checkpoints: keep the two newest
                 _prune_ckpts(keep=2)
                 last_ckpt_t = now
 
@@ -523,6 +678,54 @@ def train_loop(backend: str, rank: int = 0) -> int:
         "base_lr": BASE_LR,
         "warmup": WARMUP,
     }
+    # final held-out check — improvement vs session start is the story
+    held_end = eval_heldout(model, data_dir, SEQ)
+    _emit_eval("end", MAX_STEPS, held_end)
+    metrics["heldout_ppl"] = {"start": held_start, "end": held_end}
+
+    # sample text from the just-trained weights (deliverable: generated
+    # text each session — one line the workflows surface as an annotation)
+    try:
+        tok_path = data_dir / "tokenizer.model"
+        if not tok_path.is_file():
+            print("GEN_SKIP: no tokenizer.model under data_dir", flush=True)
+        else:
+            try:
+                import sentencepiece as spm
+            except ImportError:
+                # Kaggle images don't ship sentencepiece; internet is on for
+                # the kernel — install once, then retry (GEN must not be a
+                # silent no-op).
+                import subprocess as _sp
+                import sys as _sys
+                _sp.run([_sys.executable, "-m", "pip", "install", "-q",
+                        "sentencepiece"], check=False, timeout=300)
+                import sentencepiece as spm
+
+            # NOTE: use RESERVED directly — the bundle strips `from troc.…
+            # import …` lines, so an aliased _RES is undefined in the pushed
+            # kernel (NameError → GEN_FAILED; local runs import it fine).
+            from troc.config import RESERVED
+
+            sp_tok = spm.SentencePieceProcessor()
+            sp_tok.load(str(tok_path))
+            gen_len = int(os.environ.get("TROC_GEN_LEN", "80"))
+            gens = []
+            for prompt in ("The history of Nepal",
+                           "In machine learning, a transformer"):
+                pid = [RESERVED + i for i in sp_tok.encode(prompt, out_type=int)]
+                got = sample_text(model, pid, device, amp_ctx,
+                                  max_new=gen_len, temperature=0.8)
+                text = sp_tok.decode([i - RESERVED for i in got]) if got else ""
+                gens.append({"prompt": prompt, "gen": text})
+            print("GEN_JSON:" + json.dumps(gens, ensure_ascii=False,
+                                           separators=(",", ":")),
+                  flush=True)
+    except Exception:
+        print("GEN_FAILED: " + traceback.format_exc()[-400:], flush=True)
+
+    from troc.checkpoint import atomic_write_json
+
     atomic_write_json(METRICS_FILE, metrics)
     # single-line metrics for run_train.sh → GitHub annotation
     compact = {k: metrics[k] for k in (
@@ -538,6 +741,20 @@ def train_loop(backend: str, rank: int = 0) -> int:
     write_state(st)
     print(f"[done] step={MAX_STEPS} loss={metrics['final_loss']} "
           f"tok/s={metrics['tokens_per_s']} wall={wall:.0f}s")
+
+    # phone artifact: ONNX float + int8 from the just-trained weights.
+    # LAST for a reason: metrics/heartbeat/state are already on disk, so a
+    # worst-case export OOM can never take the session's results with it.
+    # (run_train*.sh surfaces EDGE_JSON / EDGE_FAILED as annotations.)
+    try:
+        if os.environ.get("TROC_EXPORT_ONNX", "1") != "0":
+            from troc.export import export_edge
+            _estats = export_edge(model, cfg, WORK / "edge", seq=SEQ,
+                                  batch=1, int8=True, check=True)
+            print("EDGE_JSON:" + json.dumps(_estats, separators=(",", ":")),
+                  flush=True)
+    except Exception:
+        print("EDGE_FAILED: " + traceback.format_exc()[-400:], flush=True)
     return 0
 
 
@@ -550,15 +767,54 @@ def _tpu_worker(rank: int, backend: str) -> None:
 
         traceback.print_exc()
         try:
-            write_heartbeat(
-                f"FAILED rank={rank}: {traceback.format_exc()[-500:]}")
+            from troc.checkpoint import write_heartbeat as _wh
+            _wh(HEARTBEAT, {
+                "error": traceback.format_exc()[-2000:],
+                "backend": detect_backend(), "rank": rank,
+            })
         except Exception:
             pass
         raise
 
 
+def _restore_prior_output() -> None:
+    """Pull the previous session's committed kernel output so recover() can
+    resume. Why this exists: a Kaggle session starts with an EMPTY
+    /kaggle/working — checkpoints only come back if we fetch them (the old
+    line's "working persists per-kernel" assumption was wrong: every session
+    reported plan [0,2000]). Runs ONCE in main() before any spawn, so the
+    multi-rank workers never race the download. Best-effort by design: the
+    first-ever run has no output yet, and a pull failure must degrade to a
+    fresh start, never kill the session."""
+    if not Path("/kaggle").exists():
+        return                                   # local smoke / unit test
+    slug = TROC_KERNEL_SLUG or os.environ.get("TROC_KERNEL_SLUG", "")
+    if not slug:
+        return                                   # unbundled push (spike)
+    from troc.checkpoint import recover
+    if recover(CKPT_ROOT) is not None:
+        return                                   # local checkpoint already good
+    import subprocess
+    print(f"[restore] no local checkpoint — pulling prior output of {slug}",
+          flush=True)
+    try:
+        r = subprocess.run(
+            ["kaggle", "kernels", "output", slug, "-p", str(WORK)],
+            capture_output=True, text=True, timeout=1500)
+        tail = ((r.stdout or "") + (r.stderr or ""))[-300:].replace("\n", " ")
+        print(f"[restore] pull rc={r.returncode} … {tail}", flush=True)
+        # one inventory line: did checkpoints/ (or root ckpt files) arrive?
+        top = sorted(p.name for p in WORK.iterdir())[:40]
+        print(f"[restore] working now: {top} · ckpt_root="
+              f"{CKPT_ROOT.is_dir()} {sorted(p.name for p in CKPT_ROOT.iterdir())[:6] if CKPT_ROOT.is_dir() else []}",
+              flush=True)
+    except Exception as exc:
+        print(f"[restore] pull failed ({exc}) — starting fresh", flush=True)
+
+
 def main() -> int:
     backend = detect_backend()
+    _restore_prior_output()
     if backend.startswith("tpu") and os.environ.get("TROC_TPUSINGLE") != "1":
         try:
             import torch_xla.distributed.xla_multiprocessing as xmp

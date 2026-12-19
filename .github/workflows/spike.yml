@@ -7,8 +7,9 @@ name: Kaggle Spikes
 # agent sandbox, so the summary is the diagnosis channel).
 
 on:
-  # Dispatch-only by design: pushes must never auto-burn spike quota
-  # (bundle_spike.py / kernels/spike/** edits used to trigger this).
+  # Dispatch-only: pushing bundle_spike.py / kernels/spike/** must never
+  # auto-burn spike quota (a bundle edit fires this path on every TPU
+  # integration commit). Dispatch manually when a spike is wanted.
   workflow_dispatch:
 
 concurrency:
