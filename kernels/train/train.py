@@ -19,7 +19,7 @@ Env:
   TROC_DATA      corpus dir containing pack_manifest.json + shards/
                  (default: /kaggle/input/troc-corpus-v1)
   TROC_CONFIG    troc_s (default) | tiny
-  TROC_MAX_STEPS planned total for WSD decay (default 2000)
+  TROC_MAX_STEPS planned total for WSD decay (default 3000; quota-safe session)
   TROC_SEQ / TROC_BATCH   sequence length / batch size (defaults 2048 / 2)
 
 Outputs: checkpoints under WORK/checkpoints, heartbeat.json, run_state.json,
@@ -62,11 +62,11 @@ os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 # training knobs (env-overridable)
 SEQ = int(os.environ.get("TROC_SEQ", "2048"))
 BATCH = int(os.environ.get("TROC_BATCH", "2"))
-MAX_STEPS = int(os.environ.get("TROC_MAX_STEPS", "2000"))
+MAX_STEPS = int(os.environ.get("TROC_MAX_STEPS", "3000"))
 WARMUP = int(os.environ.get("TROC_WARMUP", "200"))
 BASE_LR = float(os.environ.get("TROC_LR", "3e-4"))
 CKPT_EVERY = int(os.environ.get("TROC_CKPT_EVERY", "100"))
-STEPS_PER_SESSION = int(os.environ.get("TROC_STEPS_PER_SESSION", "6500"))
+STEPS_PER_SESSION = int(os.environ.get("TROC_STEPS_PER_SESSION", "3000"))
 LOG_EVERY = int(os.environ.get("TROC_LOG_EVERY", "10"))
 SEED = int(os.environ.get("TROC_SEED", "13"))
 

@@ -1,17 +1,17 @@
 # HANDOFF — building the TROC model (read first in a new session)
 
-> Continuation snapshot: 2026-12-19 03:25 UTC. Current Arena branch is
-> `arena/89f8f54d-troc` (based on the merge of `arena/cdbe6770-troc`); the
-> detailed operating history below was inherited from that previous session.
-> `git status` was clean at snapshot time. CI/tests, YAML validation, shell
-> syntax checks, and the flattened Kaggle bundle compile all pass locally.
-> Live Actions at snapshot: run `50435504441` (TROC-S) and `50435504400`
-> (TPU) on `arena/cdbe6770-troc` were still in progress; `50435814275`
-> (TROC-S), `50435814272` (Data Fetch), and `50435814265` (TPU) had been
-> triggered on `main` by the merge and were pending/in progress. No new
-> annotations/results were available yet. First follow-up: inspect completed
-> run annotations for run `50435504441` (job `155619023576`) and then the
-> `main` runs, specifically restore/resume step metrics, GEN, and EDGE output.
+> Current continuation: Arena branch `arena/895ddb65-troc`, based on main
+> merge `53eeb62cf49c885313a480a3ef99bb6021df3bfe`. The GPU-only/dual-T4 and
+> flat-checkpoint changes were merged via PR #12. Main run `50550657021` is
+> still running the pre-change session; new dual-T4 TROC-S run `50563459825`
+> is pending behind it. The old TPU wait run `50552216600` could not be
+> cancelled through the integration API and may finish its existing wait, but
+> its workflow was removed, so future TPU runs are disabled. A low-rate
+> monitor is active for TROC-S runs. Verify `world=2`/`data_parallel=True`,
+> nonzero `[resume]` step, and eventual metrics on run `50563459825`.
+>
+> The detailed historical operating notes below were inherited from prior
+> sessions; rely on the current status above where they conflict.
 >
 > Session `arena/cdbe6770-troc` · detailed operating notes originally updated
 > 2026-12-19 03:0x UTC. This file is the single source of continuity: mission,

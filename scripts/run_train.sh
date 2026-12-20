@@ -196,8 +196,8 @@ else
   PREQ=$(kt 60 kaggle quota 2>&1 || true)
   PREH=$(echo "$PREQ" | grep -iE "^[[:space:]]*GPU[[:space:]]" | head -1 \
     | awk '{print $3}' | tr -d 'h' || true)
-  if [ -n "$PREH" ] && awk -v r="$PREH" -v n=3.6 'BEGIN { exit !(r+0 < n+0) }'; then
-    echo "::notice::pre-push quota ${PREH}h < 3.6h needed — exiting clean; the hourly cron retries (reset 2026-12-19T00:00Z)"
+  if [ -n "$PREH" ] && awk -v r="$PREH" -v n=13.0 'BEGIN { exit !(r+0 < n+0) }'; then
+    echo "::notice::pre-push quota ${PREH}h < 13.0h needed for a full 3000-step dual-T4 session — exiting clean; the hourly cron retries after the weekly reset"
     exit 0
   fi
   echo "Pushing ${FULL} (T4, session ${SESSION_S}s)…"
