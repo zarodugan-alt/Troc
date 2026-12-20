@@ -1,14 +1,16 @@
 # HANDOFF — building the TROC model (read first in a new session)
 
-> Current continuation: Arena branch `arena/895ddb65-troc`, based on main
-> merge `53eeb62cf49c885313a480a3ef99bb6021df3bfe`. The GPU-only/dual-T4 and
-> flat-checkpoint changes were merged via PR #12. Main run `50550657021` is
-> still running the pre-change session; new dual-T4 TROC-S run `50563459825`
-> is pending behind it. The old TPU wait run `50552216600` could not be
-> cancelled through the integration API and may finish its existing wait, but
-> its workflow was removed, so future TPU runs are disabled. A low-rate
-> monitor is active for TROC-S runs. Verify `world=2`/`data_parallel=True`,
-> nonzero `[resume]` step, and eventual metrics on run `50563459825`.
+> Current continuation: Arena branch `arena/6e002e17-troc`, based on main
+> merge `72f7401d0df863a5a81e7fb1f43a1ef369eec2c6`. GPU-only/dual-T4 and
+> flat-checkpoint changes were merged via PR #12; 3000-step/quota changes via
+> PR #13. Main run `50550657021` was still active on the pre-change trainer;
+> updated T4x2 run `50564179742` was pending. TPU wait run `50552216600`
+> completed without quota use and reported its Kaggle request remains QUEUED.
+> The user now wants a TPU retry: this branch restores the TPU workflow as a
+> manual + two-hour queue monitor, preserves the existing queued request (no
+> delete/re-push), and injects Actions trainer config into the actual kernel
+> bundle. Validate `world=2`, `data_parallel=True`, and resume step in GPU;
+> TPU success requires actual allocation and a short XLA canary first.
 >
 > The detailed historical operating notes below were inherited from prior
 > sessions; rely on the current status above where they conflict.

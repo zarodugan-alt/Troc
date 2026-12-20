@@ -164,6 +164,24 @@ p.write_text(s.replace(marker, f'TROC_KERNEL_SLUG = "{full}"', 1))
 print(f"stamped {p.name} → {full}")
 PY
 
+# Kaggle script kernels do not inherit GitHub Actions job env. Inject the
+# requested trainer settings into the single-file artifact before pushing.
+python3 - "$DIR/train_full.py" <<'PY'
+import os, pathlib, sys
+p = pathlib.Path(sys.argv[1])
+s = p.read_text()
+marker = '_os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")'
+if marker not in s:
+    raise SystemExit("trainer config injection marker missing from bundle")
+keys = ("TROC_CONFIG", "TROC_SEQ", "TROC_BATCH", "TROC_MAX_STEPS",
+        "TROC_STEPS_PER_SESSION", "TROC_WARMUP", "TROC_CKPT",
+        "TROC_CKPT_EVERY", "TROC_AMP")
+settings = {k: os.environ[k] for k in keys if os.environ.get(k) is not None}
+s = s.replace(marker, marker + f"\n_os.environ.update({settings!r})", 1)
+p.write_text(s)
+print("injected Kaggle trainer settings: " + ", ".join(sorted(settings)))
+PY
+
 # ---- pre-push: never stomp an in-flight QUEUED request ------------------- #
 # Kaggle allows ONE batch TPU session per account ("Maximum batch TPU
 # session count of 1 reached"). If OUR slug is already QUEUED, that request
