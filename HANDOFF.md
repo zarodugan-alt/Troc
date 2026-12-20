@@ -1,8 +1,62 @@
 # HANDOFF — building the TROC model (read first in a new session)
 
-> Session `arena/cdbe6770-troc` · last updated 2026-12-19 03:0x UTC.
-> This file is the single source of continuity: mission, live state, all
-> tricks/gotchas learned the hard way, and the ranked next steps.
+> Continuation snapshot: 2026-12-19 03:25 UTC. Current Arena branch is
+> `arena/89f8f54d-troc` (based on the merge of `arena/cdbe6770-troc`); the
+> detailed operating history below was inherited from that previous session.
+> `git status` was clean at snapshot time. CI/tests, YAML validation, shell
+> syntax checks, and the flattened Kaggle bundle compile all pass locally.
+> Live Actions at snapshot: run `50435504441` (TROC-S) and `50435504400`
+> (TPU) on `arena/cdbe6770-troc` were still in progress; `50435814275`
+> (TROC-S), `50435814272` (Data Fetch), and `50435814265` (TPU) had been
+> triggered on `main` by the merge and were pending/in progress. No new
+> annotations/results were available yet. First follow-up: inspect completed
+> run annotations for run `50435504441` (job `155619023576`) and then the
+> `main` runs, specifically restore/resume step metrics, GEN, and EDGE output.
+>
+> Session `arena/cdbe6770-troc` · detailed operating notes originally updated
+> 2026-12-19 03:0x UTC. This file is the single source of continuity: mission,
+> live state, all tricks/gotchas learned the hard way, and the ranked next steps.
+
+### Live follow-up (checked 2026-12-19 ~04:05 UTC)
+
+- Data Fetch run `50435814272` completed successfully.
+- TROC-S run `50435504441` (job `155619023576`) and TPU run `50435504400`
+  were still in progress. On `main`, TROC-S `50435814275` and TPU
+  `50435814265` were pending behind the serialized session group.
+- Started a background continuous watcher: `scripts/watch_training_runs.py`
+  via the process `TROC training monitor`; it discovers new TROC-S/TPU runs
+  every five minutes and prints result annotations on completion.
+- Completed main-branch GPU runs provide new evidence: `50435814275` and
+  `50531485995` both succeeded but still showed empty restore inventories and
+  `[steps: 0,2000]`. The latter reported 8.192M tokens, 699 tok/s, final loss
+  4.726 (down from ~5.36, but still a fresh independent run), and working
+  `GEN_JSON`. Edge export failed; its surfaced error was truncated by the log
+  annotation path. The trainer now emits concise `GEN_FAILED`/`EDGE_FAILED`
+  causes plus one-line traceback diagnostics for future runs.
+- TPU `50532389542` completed its 120-minute queue grace successfully as a
+  wait-only run; TPU quota remained untouched. Latest observed sessions
+  `50550657021` (GPU) and `50552216600` (TPU) were still in progress.
+  Continuous monitor is running at five-minute cadence, skips historical
+  annotation downloads, and watches current/new run transitions.
+- **GPU-only direction:** per user request, TPU is retired. The TPU workflow
+  file has been removed on this branch and the watcher now tracks only TROC-S.
+  Existing TPU run `50552216600` could not be cancelled through the available
+  Actions integration (API 403); its current queue-wait job may finish its
+  grace period, but no further TPU dispatch should be started.
+- **Dual-T4 execution:** trainer now enables `torch.nn.DataParallel` across all
+  visible CUDA devices when the configured batch can feed each device. A
+  loss-only wrapper avoids gathering full vocabulary logits to GPU 0 during
+  training; eval, generation, export, and checkpoint state remain on the
+  unwrapped base model. Metrics count the actual global batch, not replicas.
+- **Resume fix now implemented on this branch (not yet deployed to main):**
+  `troc/checkpoint.py` publishes a step-stamped root-level hardlink/copy pair
+  after each committed checkpoint; startup materializes those flat Kaggle
+  outputs back into the standard checkpoint directory before `recover()`.
+  Added a round-trip test simulating the nested-output loss. This directly
+  addresses the confirmed empty nested restore path while preserving the
+  existing meta-last checkpoint commit protocol. Next verify it in a Kaggle
+  run: nonzero `[resume] step ...` and `steps:[old,new]` are the acceptance
+  criteria. Do not assume fixed until that annotation arrives.
 
 ## 1. Mission & where we are (~10% overall)
 

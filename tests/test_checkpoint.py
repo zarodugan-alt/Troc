@@ -9,8 +9,10 @@ from troc.checkpoint import (
     atomic_write_json,
     is_valid_checkpoint,
     load_state,
+    publish_flat_checkpoint,
     read_heartbeat,
     recover,
+    restore_flat_checkpoints,
     save_checkpoint,
     sweep_stale_tmp,
     write_heartbeat,
@@ -51,6 +53,25 @@ def test_save_and_recover(tmp_path):
     assert meta.step == 2 and path.name == "ckpt-002"
     state = load_state(path)
     assert torch.equal(state["w"], torch.ones(3))
+
+
+def test_flat_checkpoint_roundtrip_without_torch(tmp_path):
+    """Root-level Kaggle output files rebuild the normal nested layout."""
+    root = tmp_path / "work" / "checkpoints"
+    flat = tmp_path / "work"
+    ckpt = root / "ckpt-0000042"
+    ckpt.mkdir(parents=True)
+    (ckpt / "state.pt").write_bytes(b"checkpoint-payload")
+    (ckpt / "meta.json").write_text(_meta(42).to_json())
+
+    publish_flat_checkpoint(ckpt, flat)
+    # Simulate Kaggle returning only root-level files, not nested directories.
+    import shutil
+    shutil.rmtree(ckpt)
+    assert restore_flat_checkpoints(flat, root) == [42]
+    got = recover(root)
+    assert got is not None and got[1].step == 42
+    assert (got[0] / "state.pt").read_bytes() == b"checkpoint-payload"
 
 
 def test_crash_before_meta_is_not_committed(tmp_path):

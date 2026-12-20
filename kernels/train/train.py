@@ -456,6 +456,7 @@ def train_loop(backend: str, rank: int = 0) -> int:
     from troc.checkpoint import (
         CheckpointMeta,
         load_state,
+        publish_flat_checkpoint,
         recover,
         save_checkpoint,
         sweep_stale_tmp,
@@ -465,6 +466,16 @@ def train_loop(backend: str, rank: int = 0) -> int:
     is_tpu = backend.startswith("tpu")
     device = None
     world = 1
+    data_parallel = False
+    if backend.startswith("cuda") and torch.cuda.is_available():
+        cuda_count = torch.cuda.device_count()
+        if cuda_count > 1 and BATCH >= cuda_count:
+            # DataParallel scatters the configured batch across both Kaggle T4s.
+            world = cuda_count
+            data_parallel = True
+        elif cuda_count > 1 and rank == 0:
+            print(f"[cuda] found {cuda_count} GPUs but batch={BATCH}; "
+                  "need at least one row/GPU, using cuda:0 only", flush=True)
     xm = None
     xla_amp = None
     if is_tpu:
@@ -491,7 +502,7 @@ def train_loop(backend: str, rank: int = 0) -> int:
               f"{len(pool.shards)} shards · vocab {pool.vocab_size}")
         print(f"[config] {cfg.name} d={cfg.d_model} L={cfg.n_layers} "
               f"backend={backend} seq={SEQ} batch={BATCH} "
-              f"world={world} global_batch={BATCH * world}")
+              f"world={world} global_batch={BATCH if data_parallel else BATCH * world}")
 
     sweep_stale_tmp(CKPT_ROOT)
 
@@ -503,8 +514,22 @@ def train_loop(backend: str, rank: int = 0) -> int:
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     else:
         model = model.to(device)
+
+    train_model = model
+    if data_parallel:
+        class _LossOnly(torch.nn.Module):
+            def __init__(self, backbone):
+                super().__init__()
+                self.backbone = backbone
+
+            def forward(self, input_ids):
+                return self.backbone(input_ids, targets=input_ids)["loss"]
+
+        train_model = torch.nn.DataParallel(
+            _LossOnly(model), device_ids=list(range(world)), output_device=0)
     if rank == 0:
         print(f"[model] device={device.type} "
+              f"data_parallel={data_parallel} devices={world} "
               f"grad_ckpt={model.grad_checkpoint} "
               f"params={sum(p.numel() for p in model.parameters()):,}")
     opt = torch.optim.AdamW(model.parameters(), lr=BASE_LR,
@@ -580,11 +605,16 @@ def train_loop(backend: str, rank: int = 0) -> int:
             x = x.to(device)
 
         with amp_ctx():
-            out = model(x, targets=x)
-        loss = out["loss"]
+            if data_parallel:
+                # The loss-only wrapper avoids gathering full [B,T,V] logits
+                # from each GPU onto device 0 during the training forward.
+                loss = train_model(x).mean()
+            else:
+                out = train_model(x, targets=x)
+                loss = out["loss"]
         opt.zero_grad(set_to_none=True)
         loss.backward()
-        if world > 1:
+        if is_tpu and world > 1:
             # Data-parallel mean gradient. Zero-fill local non-grads (an
             # expert unused by this rank's rows) so EVERY rank all_reduces
             # an identical, ordered tensor list — mismatched lists would
@@ -602,7 +632,8 @@ def train_loop(backend: str, rank: int = 0) -> int:
 
         if rank == 0:
             st["step"] = step
-            st["tokens_seen"] = st.get("tokens_seen", 0) + world * BATCH * SEQ
+            global_batch = BATCH if data_parallel else world * BATCH
+            st["tokens_seen"] = st.get("tokens_seen", 0) + global_batch * SEQ
             last_loss = float(loss.detach())
 
             if step % LOG_EVERY == 0 or step == 1:
@@ -640,6 +671,10 @@ def train_loop(backend: str, rank: int = 0) -> int:
                     save_checkpoint(ckpt_path, cmeta, state=None)
                 else:
                     save_checkpoint(ckpt_path, cmeta, state=state)
+                # Kaggle output retrieval has returned no nested files across
+                # sessions; mirror the latest committed pair at /kaggle/working
+                # root so it is included by output collectors that skip dirs.
+                publish_flat_checkpoint(ckpt_path, WORK)
                 # prune old checkpoints: keep the two newest
                 _prune_ckpts(keep=2)
                 last_ckpt_t = now
@@ -721,8 +756,11 @@ def train_loop(backend: str, rank: int = 0) -> int:
             print("GEN_JSON:" + json.dumps(gens, ensure_ascii=False,
                                            separators=(",", ":")),
                   flush=True)
-    except Exception:
-        print("GEN_FAILED: " + traceback.format_exc()[-400:], flush=True)
+    except Exception as exc:
+        detail = " ".join(str(exc).split())
+        print(f"GEN_FAILED: {type(exc).__name__}: {detail}", flush=True)
+        print("GEN_TRACEBACK: " + traceback.format_exc()[-2000:].replace("\n", " | "),
+              flush=True)
 
     from troc.checkpoint import atomic_write_json
 
@@ -753,8 +791,13 @@ def train_loop(backend: str, rank: int = 0) -> int:
                                   batch=1, int8=True, check=True)
             print("EDGE_JSON:" + json.dumps(_estats, separators=(",", ":")),
                   flush=True)
-    except Exception:
-        print("EDGE_FAILED: " + traceback.format_exc()[-400:], flush=True)
+    except Exception as exc:
+        # Keep the cause on a single surfaced line; the shell annotation path
+        # splits log records and previously lost most of the traceback.
+        detail = " ".join(str(exc).split())
+        print(f"EDGE_FAILED: {type(exc).__name__}: {detail}", flush=True)
+        print("EDGE_TRACEBACK: " + traceback.format_exc()[-2000:].replace("\n", " | "),
+              flush=True)
     return 0
 
 
@@ -803,8 +846,11 @@ def _restore_prior_output() -> None:
             capture_output=True, text=True, timeout=1500)
         tail = ((r.stdout or "") + (r.stderr or ""))[-300:].replace("\n", " ")
         print(f"[restore] pull rc={r.returncode} … {tail}", flush=True)
-        # one inventory line: did checkpoints/ (or root ckpt files) arrive?
+        # First materialize step-stamped root files for output collectors that
+        # flatten or omit nested checkpoint directories, then inventory both.
+        flat_steps = restore_flat_checkpoints(WORK, CKPT_ROOT)
         top = sorted(p.name for p in WORK.iterdir())[:40]
+        print(f"[restore] flat checkpoint steps={flat_steps}", flush=True)
         print(f"[restore] working now: {top} · ckpt_root="
               f"{CKPT_ROOT.is_dir()} {sorted(p.name for p in CKPT_ROOT.iterdir())[:6] if CKPT_ROOT.is_dir() else []}",
               flush=True)

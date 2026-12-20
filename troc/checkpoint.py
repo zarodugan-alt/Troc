@@ -103,6 +103,73 @@ def is_valid_checkpoint(ckpt_dir: str | Path) -> bool:
         return False
 
 
+def _atomic_link_or_copy(src: Path, dst: Path) -> None:
+    """Publish a file atomically, preferring a same-filesystem hard link."""
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst.with_name(dst.name + ".tmp")
+    try:
+        tmp.unlink(missing_ok=True)
+        try:
+            os.link(src, tmp)
+        except OSError:
+            import shutil
+            shutil.copyfile(src, tmp)
+        os.replace(tmp, dst)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def publish_flat_checkpoint(ckpt_dir: str | Path, output_root: str | Path) -> Path:
+    """Mirror one committed checkpoint as flat Kaggle-output-friendly files.
+
+    Kaggle's output downloader has not returned nested checkpoint directories
+    reliably. Flat, step-stamped files let the next session restore the newest
+    committed state even when only root-level outputs are collected.
+    """
+    ckpt_dir, output_root = Path(ckpt_dir), Path(output_root)
+    if not is_valid_checkpoint(ckpt_dir) or not (ckpt_dir / "state.pt").is_file():
+        raise ValueError(f"cannot publish incomplete checkpoint: {ckpt_dir}")
+    meta = CheckpointMeta.from_json((ckpt_dir / "meta.json").read_text())
+    stem = f"troc-ckpt-{meta.step:09d}"
+    output_root.mkdir(parents=True, exist_ok=True)
+    # State first, meta second: the meta remains the commit marker.
+    _atomic_link_or_copy(ckpt_dir / "state.pt", output_root / f"{stem}.state.pt")
+    _atomic_link_or_copy(ckpt_dir / "meta.json", output_root / f"{stem}.meta.json")
+    # Keep just the newest flat checkpoint pair; nested checkpoints retain
+    # their independent two-generation recovery history.
+    for old in output_root.glob("troc-ckpt-*.meta.json"):
+        if old.name != f"{stem}.meta.json":
+            old_step = old.name.removeprefix("troc-ckpt-").removesuffix(".meta.json")
+            (output_root / f"troc-ckpt-{old_step}.state.pt").unlink(missing_ok=True)
+            old.unlink(missing_ok=True)
+    return output_root / f"{stem}.meta.json"
+
+
+def restore_flat_checkpoints(output_root: str | Path, ckpt_root: str | Path) -> list[int]:
+    """Materialize flat downloaded checkpoint pairs into normal checkpoint dirs."""
+    output_root, ckpt_root = Path(output_root), Path(ckpt_root)
+    restored: list[int] = []
+    for meta_path in sorted(output_root.glob("troc-ckpt-*.meta.json")):
+        try:
+            meta = CheckpointMeta.from_json(meta_path.read_text())
+            stem = f"troc-ckpt-{meta.step:09d}"
+            state_path = output_root / f"{stem}.state.pt"
+            if not state_path.is_file():
+                continue
+            target = ckpt_root / f"ckpt-{meta.step:07d}"
+            if is_valid_checkpoint(target):
+                restored.append(meta.step)
+                continue
+            target.mkdir(parents=True, exist_ok=True)
+            _atomic_link_or_copy(state_path, target / "state.pt")
+            _atomic_link_or_copy(meta_path, target / "meta.json")
+            if is_valid_checkpoint(target):
+                restored.append(meta.step)
+        except (OSError, ValueError, json.JSONDecodeError):
+            continue
+    return sorted(set(restored))
+
+
 def recover(ckpt_root: str | Path) -> tuple[Path, CheckpointMeta] | None:
     """Latest *committed* checkpoint under root; ignores stale .tmp files and
     half-written dirs (crash before meta.json)."""
