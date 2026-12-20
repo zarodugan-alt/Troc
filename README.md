@@ -2,7 +2,7 @@
 
 **TROC-1** — a from-scratch, multilingual, knowledge-focused MoE text-model
 family trained on open book sources, orchestrated by **GitHub Actions ↔
-Kaggle** free compute (GPU → TPU → weekly reset), taught by an AI
+Kaggle** free compute (dual-T4 GPU sessions across weekly quota resets), taught by an AI
 teacher-in-the-loop, and served as **swappable skill modules** on 2–8 GB RAM
 devices with **up to 1M effective context**.
 
@@ -15,7 +15,7 @@ devices with **up to 1M effective context**.
 
 ```
 you: "run"  →  teacher reviews/updates curriculum (PR)  →  Actions pushes
-kernel to Kaggle  →  train (GPU, then TPU, then wait for reset)  →  checkpoints
+kernel to Kaggle  →  train on both T4 GPUs (wait for weekly reset as needed)  →  checkpoints
 + metrics heartbeats to a Kaggle Dataset  →  evals  →  teacher verdict  →  repeat
 ```
 
@@ -26,7 +26,7 @@ kernel to Kaggle  →  train (GPU, then TPU, then wait for reset)  →  checkpoi
 | `docs/` | Architecture, secrets, roadmap (source of truth) |
 | `troc/` | Python core: config, module contract, checkpoints, reference model |
 | `kernels/train/` | Kaggle training script-kernel (resume + heartbeat + refusal parsing) |
-| `kernels/spike/` | Phase-0 spikes: backend (T4/TPU/CPU) and optimizer A/B |
+| `kernels/spike/` | Phase-0 spikes: backend (dual-T4/CPU) and optimizer A/B |
 | `modules/` | Cartridge contract (empty until Base v1.0) |
 | `curriculum/` | Teacher lesson plans (teaching lives as artifacts) |
 | `teacher/` | Teacher prompt pack + verdict schema |

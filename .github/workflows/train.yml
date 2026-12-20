@@ -5,15 +5,15 @@ name: Train TROC-S
 # and surfaces metrics/failures as annotations. GATED on the corpus dataset
 # existing — before that, the job exits cleanly without burning GPU quota.
 #
-# Full runs are normally triggered manually (workflow_dispatch) per the
-# quota cadence: GPU → TPU → WAITING_RESET → user re-triggers.
+# GPU-only training: use both available T4 devices and retry across weekly
+# quota resets. TPU training was retired because Kaggle never allocated it.
 
 on:
   workflow_dispatch:
   # Hourly heartbeat: GitHub schedules ONLY run from the default branch, so
   # this fires after the branch merges to main. Each run does ONE unit of
   # work (watch a live session / push a session if quota allows / notice a
-  # quota or TPU-capacity wait) and exits — no self-push chains (the
+  # GPU quota wait) and exits — no self-push chains (the
   # GITHUB_TOKEN cannot push to this repo; see HANDOFF.md).
   schedule:
     - cron: '7 * * * *'
@@ -29,11 +29,8 @@ on:
 permissions:
   contents: write
 
-# Serialize GPU runs: only one run executes at a time, newer arrivals cancel
-# PENDING predecessors (running ones are never cancelled). Without this, the
-# auto-continue's staggered successor pushes could race each other into
-# pushing a session while another push is starting one — a push during a
-# live session can kill it. Mirrors the TPU group (troc-train-tpu).
+# Serialize GPU runs: only one run executes at a time. A Kaggle kernel push
+# while another session is starting can cancel or replace the live workload.
 concurrency:
   group: troc-train-gpu
   cancel-in-progress: false
@@ -139,6 +136,6 @@ jobs:
           # but not the quota — bump back after the reset if desired.
           TROC_STEPS_PER_SESSION: ${{ vars.TROC_STEPS_PER_SESSION || '5000' }}
           TROC_SEQ: ${{ vars.TROC_SEQ || '2048' }}
-          TROC_BATCH: ${{ vars.TROC_BATCH || '1' }}
+          TROC_BATCH: ${{ vars.TROC_BATCH || '2' }}
           TROC_CKPT_EVERY: ${{ vars.TROC_CKPT_EVERY || '100' }}
         run: bash scripts/run_train.sh "${{ github.event.inputs.session_seconds || '43200' }}"
