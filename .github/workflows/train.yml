@@ -128,13 +128,10 @@ jobs:
           KAGGLE_USERNAME: ${{ secrets.KAGGLE_USERNAME }}
           KAGGLE_KEY: ${{ secrets.KAGGLE_KEY }}
           # trainer knobs (workflow_dispatch can override via repository vars)
-          TROC_MAX_STEPS: ${{ vars.TROC_MAX_STEPS || '2000' }}
-          # 5000 ≈ 8.4h/session at ~664 tok/s — ends by PLAN (clean output
-          # commit) inside the 10.3h GPU quota remainder before the
-          # 2026-12-19T00:00Z reset; a quota mid-session kill could lose
-          # uncommitted checkpoints. 6500 (≈11h) fits the 12h session cap
-          # but not the quota — bump back after the reset if desired.
-          TROC_STEPS_PER_SESSION: ${{ vars.TROC_STEPS_PER_SESSION || '5000' }}
+          TROC_MAX_STEPS: ${{ vars.TROC_MAX_STEPS || '3000' }}
+          # 3000 steps ≈5h wall time at measured throughput; keeps a full
+          # dual-T4 run inside quota and the 12h Kaggle session limit.
+          TROC_STEPS_PER_SESSION: ${{ vars.TROC_STEPS_PER_SESSION || '3000' }}
           TROC_SEQ: ${{ vars.TROC_SEQ || '2048' }}
           TROC_BATCH: ${{ vars.TROC_BATCH || '2' }}
           TROC_CKPT_EVERY: ${{ vars.TROC_CKPT_EVERY || '100' }}

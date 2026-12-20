@@ -6,7 +6,9 @@ Kaggle** free compute (dual-T4 GPU sessions across weekly quota resets), taught 
 teacher-in-the-loop, and served as **swappable skill modules** on 2–8 GB RAM
 devices with **up to 1M effective context**.
 
-> Status: **Phase 0 — skeleton.** No training has run yet.
+> Status: **Phase 2 — TROC-S training is active.** Training is GPU-only on
+> dual T4s; the first dual-GPU/checkpoint-resume run is queued behind a
+> pre-change session, so verify its annotations before calling the fix proven.
 > Full design: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) ·
 > Progress: [`docs/ROADMAP.md`](docs/ROADMAP.md) ·
 > Secrets: [`docs/SECRETS.md`](docs/SECRETS.md)
