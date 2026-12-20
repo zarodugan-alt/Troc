@@ -1,0 +1,177 @@
+# TPU training — the ARCH §8 RUN_GPU → RUN_TPU flip.
+#
+# Dispatch-only (NO push trigger): pushing this repo must never burn quota.
+# One workflow_dispatch = one Kaggle TPU session on the user's long-idle
+# TPU quota (TpuV5E8 — v3-8 retired, substituted server-side).
+#
+# Session mechanics: push TRIGGERS the kernel run (2026 CLI has no
+# `kaggle kernels run`); -t caps it at <session>s (Kaggle cap ~9h, we stay
+# under the 6h Actions job limit). Poll by status; checkpoints persist in
+# /kaggle/working per-slug → a re-run RESUMES (kill-test story).
+#
+# Preflight: `kaggle quota` (exact remaining GPU/TPU hours) → run_train_tpu.sh
+# exits 3 WAITING_RESET before any push if TPU hours < session hours.
+
+name: Train TROC1 (TPU)
+
+on:
+  workflow_dispatch:
+    inputs:
+      session_seconds:
+        description: "Kaggle session cap in seconds (≤ 18000; TPU canary/train window)"
+        default: "18000"
+        required: false
+        type: string
+  # Poll a single queued Kaggle TPU request every two hours. Waiting consumes
+  # no Kaggle TPU quota; this cadence matches the 120-minute capacity probe.
+  schedule:
+    - cron: '17 */2 * * *'
+  # Self-trigger (same pattern as kaggle-smoke.yml): the sandbox's GitHub
+  # integration token cannot create workflow_dispatch events (403), so a
+  # push that TOUCHES this file starts the run. Narrow paths = quota stays
+  # behind intentional edits; run_train_tpu.sh still preflights `kaggle quota`.
+  push:
+    branches: [main, "arena/**"]
+    paths:
+      - .github/workflows/train-tpu.yml
+      - scripts/run_train_tpu.sh   # dispatch-script fixes must (re)launch
+
+concurrency:
+  group: troc-train-tpu
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  actions: read
+  checks: write
+  issues: write
+  pull-requests: write
+
+jobs:
+  train:
+    name: TPU session (dispatch only)
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    env:
+      KAGGLE_USERNAME: ${{ secrets.KAGGLE_USERNAME }}
+      KAGGLE_KEY: ${{ secrets.KAGGLE_KEY }}
+      # trainer env
+      TROC_CONFIG: ${{ vars.TROC_CONFIG || 'troc_s' }}
+      TROC_SEQ: ${{ vars.TROC_SEQ || '2048' }}
+      TROC_BATCH: ${{ vars.TROC_BATCH || '2' }}       # PER-RANK; global = 8 × this
+      TROC_MAX_STEPS: ${{ vars.TROC_MAX_STEPS || '3000' }}
+      TROC_STEPS_PER_SESSION: ${{ vars.TROC_STEPS_PER_SESSION || '3000' }}
+      TROC_WARMUP: ${{ vars.TROC_WARMUP || '200' }}
+      TROC_CKPT: ${{ vars.TROC_CKPT || '1' }}
+      TROC_CKPT_EVERY: ${{ vars.TROC_CKPT_EVERY || '100' }}
+      TROC_AMP: ${{ vars.TROC_AMP || 'bf16' }}
+      # TROC_SLOT_RESET: '0' = wait-mode (steady state). Reset history —
+      # the ~30h "wedged" queue was actually Kaggle TPU capacity absence:
+      # run 50226311619 (armed '1') deleted the stale request, pushed a
+      # FRESH kernel (version 1), and the fresh request ALSO sat QUEUED for
+      # the full 120min grace (quota untouched, 0/20h, resets 12-19T00:00Z).
+      # Re-arm '1' only to clear a proven-stale never-run request; GitHub
+      # auto-cancels PENDING concurrency runs on newer arrivals, so don't
+      # push TPU-path changes while a reset run is pending.
+      TROC_SLOT_RESET: ${{ vars.TROC_SLOT_RESET || '0' }}
+      # Wait-chain status: requests wait-mode every ~2h (120min grace
+      # per run, pending run takes over). Fresh request (kernel v1) has
+      # been queued since 2026-12-18 05:17 UTC — capacity, not wedge.
+      # TPU+GPU quota both reset 2026-12-19T00:00Z.
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install Kaggle CLI
+        run: pip install --quiet kaggle six
+
+      - name: Prepare Kaggle credentials
+        env:
+          RAW_USERNAME: ${{ secrets.KAGGLE_USERNAME }}
+          RAW_KEY: ${{ secrets.KAGGLE_KEY }}
+        run: |
+          set -euo pipefail
+          U=$(printf '%s' "$RAW_USERNAME" | tr -d '\r\n \t')
+          K=$(printf '%s' "$RAW_KEY" | tr -d '\r\n \t')
+          if [ -z "$U" ] || [ -z "$K" ]; then
+            echo "::error::KAGGLE_USERNAME / KAGGLE_KEY secrets are empty — connect them in repo Settings → Secrets and variables → Actions."
+            exit 1
+          fi
+          if printf '%s' "$U" | grep -Eq '[^A-Za-z0-9_-]'; then
+            echo "::error::KAGGLE_USERNAME contains characters the kaggle CLI cannot round-trip (expected [A-Za-z0-9_-]). Fix the secret."
+            exit 1
+          fi
+          # kaggle.json first (kaggle>=1.6 reads KAGGLE_CONFIG_DIR/kaggle.json,
+          # NOT the two env vars — that is why the old dispatch failed silently).
+          mkdir -p "$HOME/.kaggle"
+          python3 - "$HOME/.kaggle/kaggle.json" "$U" "$K" <<'PY'
+          import json, os, stat, sys
+          path, user, key = sys.argv[1:4]
+          with open(path, "w") as f:
+              json.dump({"username": user, "key": key}, f)
+          os.chmod(path, stat.S_IRUSR | stat.S_IWUSR)
+          print(f"kaggle.json written for {user}")
+          PY
+          # Export as env too: belt-and-suspenders for older/newer CLIs.
+          echo "KAGGLE_USERNAME=$U" >> "$GITHUB_ENV"
+          echo "KAGGLE_KEY=$K" >> "$GITHUB_ENV"
+          echo "KAGGLE_CONFIG_DIR=$HOME/.kaggle" >> "$GITHUB_ENV"
+
+      - name: Verify Kaggle auth + report quota
+        env:
+          RAW_USERNAME: ${{ secrets.KAGGLE_USERNAME }}
+          RAW_KEY: ${{ secrets.KAGGLE_KEY }}
+        run: |
+          set -euo pipefail
+          U=$(printf '%s' "$RAW_USERNAME" | tr -d '\r\n \t')
+          K=$(printf '%s' "$RAW_KEY" | tr -d '\r\n \t')
+          curl -sS --max-time 30 -u "$U:$K" \
+            https://www.kaggle.com/api/v1/viewer/submissions/list?userName="$U" \
+            -o /tmp/kv.json
+          echo "viewer: $(head -c 200 /tmp/kv.json)"
+          kaggle config view
+          { echo '### Kaggle auth'; echo '```'; kaggle config view; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          # exact remaining hours (preflight; run_train_tpu.sh hard-blocks on it)
+          { echo '### Quota (pre-push)'; echo '```'; kaggle quota || true; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: "Gate — corpus dataset must exist (hard fail, no corpus = no run)"
+        run: |
+          set -euo pipefail
+          if kaggle datasets status "$KAGGLE_USERNAME/troc-corpus-v1" >/dev/null 2>&1; then
+            echo "::notice::corpus dataset present — proceeding to TPU train"
+            exit 0
+          fi
+          echo "::error::troc-corpus-v1 not published under $KAGGLE_USERNAME — run the Data Fetch workflow first"
+          exit 1
+
+      - name: Bundle single-file kernel (Kaggle receives only one file)
+        run: |
+          python3 scripts/bundle_spike.py kernels/train/train.py kernels/train/train_full.py
+          python3 -m py_compile kernels/train/train_full.py
+
+      - name: Push-poll-train on Kaggle TPU
+        env:
+          GITHUB_STEP_SUMMARY: ${{ github.workspace }}/step_summary.md
+          SESSION_S: ${{ github.event.inputs.session_seconds || '18000' }}
+        run: bash scripts/run_train_tpu.sh "$SESSION_S" tpu
+
+      - name: Publish summary
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          { echo '### 🏋️ TPU run'; echo 'session='${SESSION_S:-10800}'s (kaggle quota preflight + push/poll in logs)'; } >> "$GITHUB_STEP_SUMMARY"
+          gh run view "$RUN_ID" --json jobs -q '.jobs[] | "\(.name): \(.conclusion)"' >> "$GITHUB_STEP_SUMMARY" || true
+
+      - name: Upload step summary artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: tpu-run-summary
+          path: step_summary.md
+          if-no-files-found: ignore

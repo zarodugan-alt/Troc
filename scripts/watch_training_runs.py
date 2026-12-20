@@ -6,7 +6,7 @@ import time
 from datetime import datetime, timezone
 
 REPO = "zarodugan-alt/Troc"
-WORKFLOWS = {"Train TROC-S"}
+WORKFLOWS = {"Train TROC-S", "Train TROC1 (TPU)"}
 POLL_SECONDS = 300
 SEEN = {}
 
